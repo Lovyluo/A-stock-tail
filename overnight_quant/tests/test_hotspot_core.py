@@ -83,6 +83,7 @@ def open_home(monkeypatch, tmp_path):
     monkeypatch.delenv("CONCEPT_BATCH_VERIFIED_INDEXES", raising=False)
     monkeypatch.delenv("THS_HISTORY_INDEX", raising=False)
     monkeypatch.delenv("THS_HISTORY_INDEX_SHA256", raising=False)
+    monkeypatch.delenv("THS_HISTORY_BATCHES", raising=False)
     monkeypatch.setattr(offline_observation, "DEFAULT_STORE", tmp_path / "user-store")
     guard = AppTestNetworkGuard(monkeypatch)
     def reject_old(*args, **kwargs):
