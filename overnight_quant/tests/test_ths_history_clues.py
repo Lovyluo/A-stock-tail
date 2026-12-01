@@ -136,6 +136,7 @@ def test_dashboard_tags_search_full_reason_and_invalidated_anchor(pack, monkeypa
     index, sha, output, _, _ = pack
     monkeypatch.setenv("THS_HISTORY_INDEX", str(index))
     monkeypatch.setenv("THS_HISTORY_INDEX_SHA256", sha)
+    monkeypatch.delenv("THS_HISTORY_BATCHES", raising=False)
     monkeypatch.delenv("CONCEPT_BATCH_VERIFIED_INDEXES", raising=False)
     monkeypatch.setattr(offline_observation, "DEFAULT_STORE", tmp_path / "user-store")
     guard = AppTestNetworkGuard(monkeypatch)
@@ -143,7 +144,7 @@ def test_dashboard_tags_search_full_reason_and_invalidated_anchor(pack, monkeypa
     monkeypatch.setattr(dashboard, "run_dashboard_action", lambda *a: pytest.fail("legacy action"))
     app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=15).run()
     assert not app.exception
-    assert app.title[0].value == "历史题材归因线索"
+    assert app.title[0].value == "10月30日标记的历史题材线索"
     assert any("2条样本" in x.value for x in app.markdown)
     assert any("题材甲+题材乙" == x.value for x in app.text)
     next(x for x in app.selectbox if x.label == "查看题材关联记录").select("题材丙").run()
@@ -155,3 +156,62 @@ def test_dashboard_tags_search_full_reason_and_invalidated_anchor(pack, monkeypa
     app.run()
     assert any("拒绝读取" in x.value for x in app.error)
     assert not app.dataframe and not any(guard.business_attempts.values())
+
+
+@pytest.mark.parametrize("dates,title", [
+    (["2026-11-25"], "11月25日标记的历史题材线索"),
+    (["2026-10-30"], "10月30日标记的历史题材线索"),
+    (["2026-11-25", "2026-10-30"], "日期不一致的历史题材线索"),
+    ([], "日期未确认的历史题材线索"),
+    (["20261125"], "日期未确认的历史题材线索"),
+])
+def test_title_uses_only_exact_row_date_label(dates, title):
+    from overnight_quant.ui.ths_history_clues import _history_title
+    assert _history_title({"row_dates_raw": dates}) == title
+
+
+@pytest.mark.parametrize("value", ["not-json", "[]", "{}", '[{"batch_id":"x"}]',
+    json.dumps([{"batch_id": "test-unc", "index_path": "//server/share/index.json", "index_sha256": "a" * 64}])])
+def test_invalid_catalog_does_not_fall_back_to_other_material(monkeypatch, value):
+    from overnight_quant.ui.ths_history_clues import _configured_batches
+    monkeypatch.setenv("THS_HISTORY_BATCHES", value)
+    with pytest.raises(ValueError):
+        _configured_batches()
+
+
+def test_two_batch_selection_resets_filters_and_rejects_mismatched_identity(monkeypatch, tmp_path):
+    from streamlit.testing.v1 import AppTest
+    from overnight_quant.ui import dashboard, offline_observation, ths_history_clues as ui
+    first = explain([row(reason="新批题材")])
+    second = explain([row("600000", "旧批题材")])
+    first.update(batch_id="test-new", row_dates_raw=["2026-11-25"], index_sha256="a" * 64)
+    second.update(batch_id="test-old", row_dates_raw=["2026-10-30"], index_sha256="b" * 64)
+    config = [{"batch_id": "test-new", "index_path": str(tmp_path / "new.json"), "index_sha256": "a" * 64},
+              {"batch_id": "test-old", "index_path": str(tmp_path / "old.json"), "index_sha256": "b" * 64}]
+    monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps(config))
+    monkeypatch.delenv("CONCEPT_BATCH_VERIFIED_INDEXES", raising=False)
+    monkeypatch.setattr(offline_observation, "DEFAULT_STORE", tmp_path / "user-store")
+    monkeypatch.setattr(ui, "load_history", lambda path, sha: deepcopy(first if sha == "a" * 64 else second))
+    guard = AppTestNetworkGuard(monkeypatch)
+    app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=15).run()
+    assert not app.exception and not app.dataframe
+    next(x for x in app.selectbox if x.label == "历史归因批次").select("test-new").run()
+    assert not app.exception and app.title[0].value == "11月25日标记的历史题材线索"
+    assert any("1个不同原文标签｜1次标签—记录关联" in x.value for x in app.markdown)
+    next(x for x in app.text_input if x.label == "搜索代码、名称或归因原文").set_value("新批").run()
+    next(x for x in app.selectbox if x.label == "历史归因批次").select("test-old").run()
+    assert not app.exception and app.title[0].value == "10月30日标记的历史题材线索"
+    assert next(x for x in app.text_input if x.label == "搜索代码、名称或归因原文").value == ""
+    assert app.dataframe[1].value["来源代码"].tolist() == ["600000"]
+    second["batch_id"] = "different"
+    app.run()
+    assert not app.dataframe and any("selected_batch_identity" in x.value for x in app.error)
+    assert not (tmp_path / "user-store").exists() and not any(guard.business_attempts.values())
+
+
+def test_duplicate_batch_ids_rejected(monkeypatch, tmp_path):
+    from overnight_quant.ui.ths_history_clues import _configured_batches
+    entry = {"batch_id": "test-duplicate", "index_path": str(tmp_path / "index.json"), "index_sha256": "a" * 64}
+    monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps([entry, entry]))
+    with pytest.raises(ValueError, match="duplicate"):
+        _configured_batches()

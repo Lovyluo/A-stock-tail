@@ -44,7 +44,6 @@ def render(st):
         overflow-wrap: anywhere;
     }
     </style>""", unsafe_allow_html=True)
-    st.title("历史题材归因线索")
     st.caption("历史来源线索 · 非当前热点或买卖参考")
     from overnight_quant.ui.ths_history_clues import render as render_clues
     render_clues(st)
