@@ -7,6 +7,12 @@ import re
 
 from overnight_quant.data.ths_history_clues import load_history
 
+MULTI_DAY_BATCHES = {
+    "2026-11-25": "ths-date-20261125-01",
+    "2026-11-26": "ths-date-20261126-01",
+    "2026-11-27": "ths-date-20261127-01",
+}
+
 
 def _configured_batches():
     raw = os.environ.get("THS_HISTORY_BATCHES", "")
@@ -48,14 +54,69 @@ def _clear_filters(st):
         st.session_state.pop(key, None)
 
 
+def _render_multi_day(st, batches):
+    st.title("多日题材线索")
+    histories = {}
+    try:
+        for day, batch_id in MULTI_DAY_BATCHES.items():
+            history = load_history(*batches[batch_id])
+            if (history["batch_id"] != batch_id or history["request_target_date"] != day
+                    or history["row_dates_raw"] != [day] or not history["received_records"]):
+                raise ValueError("multi_day_batch_identity_or_date_invalid")
+            histories[day] = history
+        current = _configured_batches()
+        if any(current.get(batch_id) != batches[batch_id] for batch_id in MULTI_DAY_BATCHES.values()):
+            raise ValueError("multi_day_batch_configuration_changed")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        st.error(f"多日线索拒绝读取：{type(exc).__name__}: {exc}")
+        return
+
+    st.caption("历史返回，样本规模不一致、覆盖未知。三份出现不等于连续交易日持续走强；未出现不代表退出或退潮。")
+    st.write("样本行数：" + "｜".join(f"{day}：{h['received_records']}条" for day, h in histories.items()))
+    matches = {}
+    for day, history in histories.items():
+        for record in history["records"]:
+            for label in record["tags"]:
+                matches.setdefault(label, {}).setdefault(day, []).append(record)
+    groups = {n: sorted(label for label, days in matches.items() if len(days) == n) for n in (3, 2)}
+    scope = st.radio("出现范围", (3, 2), format_func=lambda n: f"{'三份均出现' if n == 3 else '仅两份出现'}（{len(groups[n])}）",
+                     horizontal=True, key="ths_multi_day_scope")
+    st.caption("仅匹配拆分后的精确原文标签，每批内完整记录去重；按文字排序，不合并近义词，不是热度排名。")
+    if groups[scope]:
+        selected = st.selectbox("查看题材的来源记录", groups[scope], key=f"ths_multi_day_label_{scope}")
+        if selected is not None:
+            for day, history in histories.items():
+                rows = matches[selected].get(day)
+                st.subheader(f"{day} · {len(rows)}条关联记录" if rows else f"{day} · 本样本未出现")
+                st.caption(f"实际取得：{history['response_completed_at']}｜批次：{history['batch_id']}")
+                for record in rows or ():
+                    st.text(f"{record['code_raw']} {record['name_raw']}｜市场原值：{record['market_raw']}｜来源行号：{record['source_row']}")
+                    st.text(record["reason_raw"])
+    else:
+        st.info("本范围没有符合的精确标签。")
+    st.caption("来源行号从0起。代码、名称和市场仅为来源原值，规范身份未确认，不提供证券操作。")
+    with st.expander("多日样本与维护详情"):
+        st.caption("用途依据 UNKNOWN；明文 HTTP 非 TLS 认证原件。行内日期不证明事件时间或当时可见。")
+        st.json([{"batch_id": h["batch_id"], "target_date": h["request_target_date"],
+                  "row_dates": h["row_dates_raw"], "source_top_level_time_raw": h["source_top_level_time_raw"],
+                  "response_completed_at": h["response_completed_at"], "index_sha256": h["index_sha256"]}
+                 for h in histories.values()])
+
+
 def render(st):
-    heading = st.empty()
-    heading.title("历史题材归因线索")
     try:
         batches = _configured_batches()
     except (UnicodeError, ValueError, TypeError) as exc:
         st.error(f"历史批次配置拒绝：{type(exc).__name__}: {exc}")
         return
+    if all(batch_id in batches for batch_id in MULTI_DAY_BATCHES.values()):
+        view = st.radio("归因线索视图", ("多日题材线索", "单批历史线索"), horizontal=True, key="ths_history_view")
+        if view == "多日题材线索":
+            _render_multi_day(st, batches)
+            return
+
+    heading = st.empty()
+    heading.title("历史题材归因线索")
     selected = None
     choice = None
     if batches:
