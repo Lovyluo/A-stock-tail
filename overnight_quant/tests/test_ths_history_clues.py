@@ -215,3 +215,73 @@ def test_duplicate_batch_ids_rejected(monkeypatch, tmp_path):
     monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps([entry, entry]))
     with pytest.raises(ValueError, match="duplicate"):
         _configured_batches()
+
+
+def test_multi_day_dashboard_exact_groups_trace_and_changed_anchor(monkeypatch, tmp_path):
+    from streamlit.testing.v1 import AppTest
+    from overnight_quant.ui import dashboard, offline_observation
+    from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES
+
+    entries, verified_samples = [], {}
+    for day, batch_id in {**MULTI_DAY_BATCHES, "2026-10-30": "old"}.items():
+        dst = tmp_path / batch_id
+        dst.mkdir()
+        day_row = row(code=f"0000{day[-2:]}", date=day, reason="共同+共同+仅两份+特有" if day.endswith("25") else
+                      "共同+仅两份" if day.endswith("26") else "共同+仅两份变体" if day.endswith("27") else "旧批题材")
+        rows = [day_row, deepcopy(day_row)] if day.endswith("25") else [day_row]
+        verified_samples[batch_id] = sample(rows)
+        files = []
+        for name, value in {
+            "request.json": {"target_date": day, "started_at": "2026-12-02T12:10:00+08:00"},
+            "response.json": {"response_completed_at": f"2026-12-02T12:10:{day[-2:]}+08:00"},
+            "completion.json": {"fixture": batch_id}, "intent.json": {"batch_id": batch_id},
+        }.items():
+            path = dst / name
+            raw = json.dumps(value).encode()
+            path.write_bytes(raw)
+            files.append({"file": name, "path": str(path), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+        returned = dst / "returned.json"
+        returned.write_bytes(b"{}")
+        index = dst / "index.json"
+        index.write_text(json.dumps({"output": str(dst), "files": files, "completion_sha256": files[2]["sha256"],
+                                     "returned_result": str(returned), "returned_sha256": hashlib.sha256(b"{}").hexdigest()}),
+                         encoding="utf-8")
+        entries.append({"batch_id": batch_id, "index_path": str(index), "index_sha256": hashlib.sha256(index.read_bytes()).hexdigest()})
+
+    # Real per-file anchors and UI reader, with only the capture verifier stubbed for fixtures.
+    monkeypatch.setattr(clues, "verify", lambda directory, *args: {
+        "evidence_integrity_verified": True, "capture_execution_result": "PASSED", "execution_time_verified": True,
+        "synthetic_test_only": False, "sample": deepcopy(verified_samples[directory.name]),
+    })
+    monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps(entries))
+    monkeypatch.delenv("CONCEPT_BATCH_VERIFIED_INDEXES", raising=False)
+    monkeypatch.setattr(offline_observation, "DEFAULT_STORE", tmp_path / "user-store")
+    guard = AppTestNetworkGuard(monkeypatch)
+    app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=15).run()
+    assert not app.exception and app.title[0].value == "多日题材线索"
+    assert any("规模不一致、覆盖未知" in c.value for c in app.caption)
+    assert next(x for x in app.selectbox if x.label == "查看题材的来源记录").options == ["共同"]
+    assert sum("2026-11-" in s.value and "1条关联记录" in s.value for s in app.subheader) == 3
+    assert any("000025 测试证券｜市场原值：99｜来源行号：0" == t.value for t in app.text)
+    assert any(t.value == "共同+共同+仅两份+特有" for t in app.text)
+    assert any("12:10:25" in c.value and MULTI_DAY_BATCHES["2026-11-25"] in c.value for c in app.caption)
+    next(x for x in app.radio if x.label == "出现范围").set_value(2).run()
+    assert not app.exception and next(x for x in app.selectbox if x.label == "查看题材的来源记录").options == ["仅两份"]
+    assert any(s.value == "2026-11-27 · 本样本未出现" for s in app.subheader)
+    assert all("000027" not in t.value and "旧批题材" not in t.value for t in app.text)
+
+    # A correctly anchored index for the wrong batch is not a valid alias.
+    wrong = [dict(e) for e in entries]
+    wrong[2].update(index_path=entries[0]["index_path"], index_sha256=entries[0]["index_sha256"])
+    monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps(wrong))
+    app.run()
+    assert any("multi_day_batch_identity_or_date_invalid" in e.value for e in app.error) and not app.text
+    monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps(entries))
+    (tmp_path / MULTI_DAY_BATCHES["2026-11-27"] / "response.json").write_bytes(b"{}")
+    app.run()
+    assert any("historical_file_anchor_changed" in e.value for e in app.error) and not app.text
+
+    next(x for x in app.radio if x.label == "归因线索视图").set_value("单批历史线索").run()
+    next(x for x in app.selectbox if x.label == "历史归因批次").select("old").run()
+    assert not app.exception and not app.error and any(t.value == "旧批题材" for t in app.text)
+    assert not app.button and not (tmp_path / "user-store").exists() and not any(guard.business_attempts.values())
