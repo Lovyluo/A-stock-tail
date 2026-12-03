@@ -179,31 +179,67 @@ def test_invalid_catalog_does_not_fall_back_to_other_material(monkeypatch, value
         _configured_batches()
 
 
-def test_two_batch_selection_resets_filters_and_rejects_mismatched_identity(monkeypatch, tmp_path):
+def test_batch_selection_scopes_widgets_and_rejects_mismatched_identity(monkeypatch, tmp_path):
     from streamlit.testing.v1 import AppTest
     from overnight_quant.ui import dashboard, offline_observation, ths_history_clues as ui
-    first = explain([row(reason="新批题材")])
-    second = explain([row("600000", "旧批题材")])
-    first.update(batch_id="test-new", row_dates_raw=["2026-11-25"], index_sha256="a" * 64)
-    second.update(batch_id="test-old", row_dates_raw=["2026-10-30"], index_sha256="b" * 64)
-    config = [{"batch_id": "test-new", "index_path": str(tmp_path / "new.json"), "index_sha256": "a" * 64},
-              {"batch_id": "test-old", "index_path": str(tmp_path / "old.json"), "index_sha256": "b" * 64}]
+    histories, config = {}, []
+    for letter, day, rows in [
+        ("a", "2026-11-25", [row(), row("002122", "仅甲题材")]),
+        ("b", "2026-11-26", [row("600000", "仅乙题材"), row("002122", "乙批另一条")]),
+        ("c", "2026-11-27", [row("600519", "仅丙题材")]),
+    ]:
+        sha, batch_id = letter * 64, f"test-{letter}"
+        history = explain([dict(item, date=day) for item in rows])
+        history.update(batch_id=batch_id, request_target_date=day, index_sha256=sha)
+        histories[sha] = history
+        config.append({"batch_id": batch_id, "index_path": str(tmp_path / f"{letter}.json"), "index_sha256": sha})
     monkeypatch.setenv("THS_HISTORY_BATCHES", json.dumps(config))
     monkeypatch.delenv("CONCEPT_BATCH_VERIFIED_INDEXES", raising=False)
     monkeypatch.setattr(offline_observation, "DEFAULT_STORE", tmp_path / "user-store")
-    monkeypatch.setattr(ui, "load_history", lambda path, sha: deepcopy(first if sha == "a" * 64 else second))
+    monkeypatch.setattr(ui, "load_history", lambda path, sha: deepcopy(histories[sha]))
     guard = AppTestNetworkGuard(monkeypatch)
     app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=15).run()
     assert not app.exception and not app.dataframe
-    next(x for x in app.selectbox if x.label == "历史归因批次").select("test-new").run()
-    assert not app.exception and app.title[0].value == "11月25日标记的历史题材线索"
-    assert any("1个不同原文标签｜1次标签—记录关联" in x.value for x in app.markdown)
-    next(x for x in app.text_input if x.label == "搜索代码、名称或归因原文").set_value("新批").run()
-    next(x for x in app.selectbox if x.label == "历史归因批次").select("test-old").run()
-    assert not app.exception and app.title[0].value == "10月30日标记的历史题材线索"
-    assert next(x for x in app.text_input if x.label == "搜索代码、名称或归因原文").value == ""
-    assert app.dataframe[1].value["来源代码"].tolist() == ["600000"]
-    second["batch_id"] = "different"
+
+    def selectbox(label):
+        return next(x for x in app.selectbox if x.label == label)
+
+    def search_box():
+        return next(x for x in app.text_input if x.label == "搜索代码、名称或归因原文")
+
+    def open_batch(letter, day, codes, tag_count):
+        selectbox("历史归因批次").select(f"test-{letter}").run()
+        assert not app.exception and app.title[0].value == f"11月{day}日标记的历史题材线索"
+        assert any(f"{tag_count}个不同原文标签｜{tag_count}次标签—记录关联" in x.value for x in app.markdown)
+        assert any(f"请求目标日期：2026-11-{day}｜行内date：2026-11-{day}" in x.value for x in app.markdown)
+        assert any("顶层日期原值" in x.value and "采集时间" in x.value for x in app.markdown)
+        assert search_box().value == "" and selectbox("查看题材关联记录").value == "全部标签"
+        assert app.dataframe[1].value["来源代码"].tolist() == codes
+
+    open_batch("a", 25, ["000001", "002122"], 3)
+    # Reused IDs let the browser keep old values even when AppTest sees the callback clear them.
+    first_search_id = search_box().id
+    selectbox("查看题材关联记录").select("仅甲题材").run()
+    search_box().set_value("002122").run()
+    app.run()
+    assert search_box().id == first_search_id and search_box().value == "002122"
+    assert app.dataframe[1].value["来源代码"].tolist() == ["002122"]
+    first_record_id = selectbox("查看完整原文与日期依据").value
+
+    open_batch("b", 26, ["600000", "002122"], 2)
+    assert search_box().id != first_search_id
+    assert "仅甲题材" not in selectbox("查看题材关联记录").options
+    assert selectbox("查看完整原文与日期依据").value != first_record_id
+    second_search_id = search_box().id
+    search_box().set_value("002122").run()
+    open_batch("c", 27, ["600519"], 1)
+    assert search_box().id != second_search_id
+
+    open_batch("b", 26, ["600000", "002122"], 2)  # No search on C.
+    search_box().set_value("不存在").run()
+    assert any("本次筛选没有" in x.value for x in app.info) and len(app.dataframe) == 1
+    open_batch("c", 27, ["600519"], 1)
+    histories["c" * 64]["batch_id"] = "different"
     app.run()
     assert not app.dataframe and any("selected_batch_identity" in x.value for x in app.error)
     assert not (tmp_path / "user-store").exists() and not any(guard.business_attempts.values())
