@@ -49,11 +49,6 @@ def _history_title(history):
     return f"{value.month}月{value.day}日标记的历史题材线索"
 
 
-def _clear_filters(st):
-    for key in ("ths_history_tag", "ths_history_search", "ths_history_record"):
-        st.session_state.pop(key, None)
-
-
 def _render_multi_day(st, batches):
     st.title("多日题材线索")
     histories = {}
@@ -121,7 +116,7 @@ def render(st):
     choice = None
     if batches:
         selected = st.selectbox("历史归因批次", list(batches), index=None, placeholder="明确选择一个历史批次",
-                                key="ths_history_batch", on_change=_clear_filters, args=(st,))
+                                key="ths_history_batch")
         choice = batches.get(selected)
     with st.expander("线索材料与维护详情"):
         if batches:
@@ -144,6 +139,8 @@ def render(st):
         st.error(f"历史线索拒绝读取：{type(exc).__name__}: {exc}")
         return
 
+    # A different verified batch must remount its controls in the browser.
+    batch_scope = f"{history['batch_id']}:{history['index_sha256']}"
     heading.title(_history_title(history))
     st.caption(f"所选独立批次：{history['batch_id']}；不会混入其他日期或批次。")
     st.caption("不同日期仅是不同捕获样本；覆盖未知，未出现不证明题材消失，也不据此判断升温、退潮或持续性。")
@@ -159,8 +156,8 @@ def render(st):
     st.caption("完整原始记录完全一致才去重；每条记录对同一标签只计一次。不同标签可能对应同一记录，"
                "计数不能相加当作股票总数；不合并近义词，不按涨幅或成交额排序。")
     labels = [item["label"] for item in tags]
-    chosen = st.selectbox("查看题材关联记录", ["全部标签", *labels], key="ths_history_tag")
-    search = st.text_input("搜索代码、名称或归因原文", key="ths_history_search").strip().casefold()
+    chosen = st.selectbox("查看题材关联记录", ["全部标签", *labels], key=f"ths_history_tag:{batch_scope}")
+    search = st.text_input("搜索代码、名称或归因原文", key=f"ths_history_search:{batch_scope}").strip().casefold()
     records = [item for item in history["records"] if (chosen == "全部标签" or chosen in item["tags"])
                and (not search or search in " ".join(str(item.get(key) or "") for key in
                     ("code_raw", "name_raw", "reason_raw")).casefold())]
@@ -172,7 +169,7 @@ def render(st):
                    "完整归因原文": item["reason_raw"]} for item in records], hide_index=True, use_container_width=True)
     selected = st.selectbox("查看完整原文与日期依据", [item["record_id"] for item in records],
                             format_func=lambda value: next(f"{item['code_raw']} · {item['name_raw']}" for item in records
-                                                           if item["record_id"] == value), key="ths_history_record")
+                                                           if item["record_id"] == value), key=f"ths_history_record:{batch_scope}")
     record = next(item for item in records if item["record_id"] == selected)
     st.text(record["reason_raw"] if isinstance(record["reason_raw"], str) else "归因原值不是文本")
     st.write(f"来源代码 {record['code_raw']}｜来源名称 {record['name_raw']}｜market原值 {record['market_raw']}")
