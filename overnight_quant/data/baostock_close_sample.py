@@ -1,0 +1,611 @@
+"""Bounded BaoStock close evidence for the frozen THS research sample."""
+from __future__ import annotations
+
+import time
+
+ENTRY_STARTED = time.perf_counter()
+
+import argparse
+import contextlib
+import ctypes
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import importlib.metadata
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import re
+from stat import FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT
+import subprocess
+import sys
+from zipfile import ZipFile
+
+from overnight_quant.data.mootdx_node_benchmark import write_benchmark_json_atomic as seal
+from overnight_quant.data.probe_worker_process import (
+    MAX_BOUNDED_WORKER_INPUT_BYTES,
+    run_probe_worker_process,
+)
+
+VERSION = "baostock_research_close_sample_v1"
+CN = timezone(timedelta(hours=8))
+POOL_SHA = "b902b5cf0d7bc1fc2703e5d80f6863348ab26e58b19e58eb6cb6b9d04627f9b1"
+# Each entry is a separate static disclosure match, not an interpretation of market.
+IDENTITIES = (
+    (17, "600280", "中央商场", "sh.600280"),
+    (17, "603030", "全筑股份", "sh.603030"),
+    (17, "603960", "克来机电", "sh.603960"),
+    (22, "600180", "*ST瑞茂", "sh.600180"),
+    (33, "002144", "宏达高科", "sz.002144"),
+)
+CODES = tuple(row[3] for row in IDENTITIES)
+STAGES = ("login", "calendar", *CODES, "logout")
+MESSAGE = dict(zip(STAGES, ("00", "33", *("95",) * 5, "02")))
+FIELDS = "date,code,close,adjustflag,tradestatus"
+WHEEL_SHA = "0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8"
+CONTRACT = {
+    "schema": VERSION, "research_pool_sha256": POOL_SHA, "codes": list(CODES),
+    "sdk_version": "0.9.4", "sdk_wheel_sha256": WHEEL_SHA,
+    "calendar_rule": "LAST_21_TRADING_DATES_STRICTLY_BEFORE_RUN_DATE",
+    "calendar_lookback_days": 120, "daily_fields": FIELDS, "frequency": "d",
+    "adjustflag": "2", "work_seconds": 115, "cleanup_seconds": 5,
+    "max_sdk_calls": 8, "max_sdk_messages": 8, "max_tcp_connect_attempts": 1,
+}
+
+
+def _require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _dos_device(drive):
+    target = ctypes.create_unicode_buffer(4096)
+    if ctypes.windll.kernel32.QueryDosDeviceW(drive, target, len(target)):
+        return target.value
+    return ""
+
+
+def _drive_type(root):
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def _attributes(path):
+    # GetFileAttributesW inspects the final entry, not the target of a link.
+    get_attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+    get_attributes.restype = ctypes.c_uint32
+    value = get_attributes(str(path))
+    if value == 0xffffffff:
+        error = ctypes.get_last_error()
+        if error == 2:  # ERROR_FILE_NOT_FOUND; missing parent is not an allowed leaf.
+            return None
+        raise ctypes.WinError(error)
+    return value
+
+
+def _local_path(value, *, directory=False, allow_missing_leaf=False):
+    """Accept only absolute paths on direct, fixed Windows volumes."""
+    _require(os.name == "nt", "local_path_not_supported_on_this_platform")
+    parsed = re.fullmatch(r"([A-Za-z]:)[\\/](.+)", os.fspath(value))
+    _require(parsed is not None, "local_absolute_drive_path_required")
+    drive, tail = parsed.groups()
+    parts = re.split(r"[\\/]", tail)
+    _require(all(part and not part.endswith((".", " "))
+                 and not re.search(r'[:*?"<>|\x00-\x1f]', part)
+                 and not PureWindowsPath(part).is_reserved() for part in parts),
+             "local_path_component_invalid")
+    # Inspect the DOS device mapping before probing even the drive root.
+    _require(re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+", _dos_device(drive), re.IGNORECASE),
+             "local_direct_volume_required")
+    _require(_drive_type(drive + "\\") == 3, "local_fixed_drive_required")
+
+    path = Path(drive + "\\")
+    for index, part in enumerate(parts):
+        path /= part
+        leaf = index == len(parts) - 1
+        attrs = _attributes(path)
+        if attrs is None and leaf and allow_missing_leaf:
+            return path
+        _require(attrs is not None, "local_path_component_missing")
+        _require(not attrs & FILE_ATTRIBUTE_REPARSE_POINT, "local_reparse_point_rejected")
+        _require(bool(attrs & FILE_ATTRIBUTE_DIRECTORY) == (directory or not leaf),
+                 "local_path_type_mismatch")
+    return path
+
+
+def _sha(path):
+    return sha256(_local_path(path).read_bytes()).hexdigest()
+
+
+def _read(path, expected=None, *, limit=1_048_576):
+    with _local_path(path).open("rb") as stream:
+        raw = stream.read(limit + 1)
+    _require(len(raw) <= limit, "evidence_byte_limit")
+    if expected is not None:
+        _require(sha256(raw).hexdigest() == expected, "anchor_mismatch")
+    return json.loads(raw.decode("utf-8", "strict"))
+
+
+def _day(value):
+    parsed = date.fromisoformat(value)
+    _require(parsed.isoformat() == value, "noncanonical_date")
+    return parsed
+
+
+def _stamp(value):
+    parsed = datetime.fromisoformat(value)
+    _require(parsed.utcoffset() == CN.utcoffset(None), "beijing_timestamp_required")
+    return parsed
+
+
+def _now():
+    return datetime.now(CN)
+
+
+def _window(plan, stamp):
+    return _stamp(plan["window_start"]) <= stamp < _stamp(plan["window_end"])
+
+
+def _validate(plan):
+    extra = {"run_date", "window_start", "window_end", "output", "approved_sha",
+             "identity_status", "scope", "sdk_wheel"}
+    _require(set(plan) == set(CONTRACT) | extra, "invalid_plan_fields")
+    _require(all(type(plan[k]) is type(v) and plan[k] == v for k, v in CONTRACT.items()),
+             "plan_contract_mismatch")
+    day = _day(plan["run_date"])
+    start, end = (_stamp(plan[k]) for k in ("window_start", "window_end"))
+    _require(start < end and start.date() == end.date() == day, "plan_window_invalid")
+    output = _local_path(plan["output"], directory=True, allow_missing_leaf=True)
+    # Only the directory entry matters, even if .git itself is a reparse point.
+    _require(all(_attributes(p / ".git") is None for p in output.parents),
+             "output_must_be_outside_repository")
+    _require(re.fullmatch("[a-f0-9]{40}", plan["approved_sha"]), "plan_code_invalid")
+    _require(plan["identity_status"] == dict.fromkeys(CODES, "SUPPORTED_STATIC"),
+             "five_identities_required")
+    _require(plan["scope"] in ("TEST_ONLY", "LIMITED_LIVE"), "plan_scope_invalid")
+    if plan["scope"] == "LIMITED_LIVE":
+        _require(_sha(plan["sdk_wheel"]) == WHEEL_SHA, "sdk_wheel_anchor_mismatch")
+    else:
+        _require(plan["sdk_wheel"] is None, "fixture_cannot_load_sdk")
+    return output
+
+
+def _approval(plan, plan_sha, path, anchor):
+    from overnight_quant.data.quote_observation_permit import (
+        LOCAL_PERMIT_SCHEMA, _check_approval_reference, _code_matches,
+    )
+
+    _require(bool(path and anchor), "separate_user_approval_required")
+    auth = _read(path, anchor, limit=65536)
+    expected = {"schema": VERSION, "status": "USER_APPROVED", "plan_sha256": plan_sha,
+                "purpose": "PERSONAL_INTERNAL_HISTORICAL_CLOSE_EVIDENCE",
+                "source_use_basis": "UNKNOWN", "known_use_constraint": "NO_KNOWN_PROHIBITION",
+                "acknowledges_unknown_basis": True, "non_public": True, "single_use": True,
+                "no_access_control_bypass": True}
+    _require(set(auth) == set(expected) | {"approval_reference"} and
+             all(type(auth[k]) is type(v) and auth[k] == v for k, v in expected.items()),
+             "approval_scope_mismatch")
+    ref = auth["approval_reference"]
+    _local_path(ref["local_original_path"])
+    _check_approval_reference(LOCAL_PERMIT_SCHEMA, ref, plan["approved_sha"])
+    _require(_stamp(auth["approval_reference"]["operator_check"]["checked_at"]) <= _now(),
+             "approval_check_in_future")
+    _code_matches(plan["approved_sha"])
+
+
+def _calendar_parameters(plan):
+    day = _day(plan["run_date"])
+    return {"start_date": str(day - timedelta(days=120)), "end_date": str(day - timedelta(days=1))}
+
+
+def _strings(rows, width):
+    _require(isinstance(rows, list) and all(isinstance(r, list) and len(r) == width and
+             all(isinstance(v, str) for v in r) for r in rows), "sdk_string_rows_required")
+    return rows
+
+
+def _sessions(value, plan):
+    _require(value["fields"] == ["calendar_date", "is_trading_day"], "calendar_fields_mismatch")
+    rows = _strings(value["rows"], 2)
+    start = _day(_calendar_parameters(plan)["start_date"])
+    expected = {str(start + timedelta(days=n)) for n in range(120)}
+    _require(len(rows) == 120 and {d for d, _ in rows} == expected and
+             all(flag in ("0", "1") for _, flag in rows), "calendar_invalid_or_incomplete")
+    sessions = sorted(d for d, flag in rows if flag == "1")
+    _require(len(sessions) >= 21, "calendar_fewer_than_21_sessions")
+    return sessions[-21:]
+
+
+def _daily_parameters(code, sessions):
+    return {"code": code, "fields": FIELDS, "start_date": sessions[0], "end_date": sessions[-1],
+            "frequency": "d", "adjustflag": "2"}
+
+
+def _check_daily(value, code, sessions):
+    _require(value["fields"] == FIELDS.split(","), "daily_fields_mismatch")
+    rows = _strings(value["rows"], 5)
+    _require(len(rows) == 21 and {r[0] for r in rows} == set(sessions), "daily_coverage_or_duplicate")
+    for _, native_code, close, adjustflag, _ in rows:
+        _require(native_code == code and adjustflag == "2", "daily_identity_or_adjustment")
+        try:
+            price = Decimal(close)
+        except InvalidOperation:
+            raise ValueError("daily_close_invalid") from None
+        _require(price.is_finite() and price > 0, "daily_close_invalid")
+
+
+def _returned_ok(value):
+    _require(value["error_code"] == "0", "sdk_error:" + str(value["error_code"]))
+
+
+class Dispatch:
+    """Journal observed SDK dispatch hooks before allowing each operation."""
+
+    def __init__(self, root, task):
+        self.root, self.task = root, task
+        self.stage, self.seen, self.violation = None, set(), None
+
+    def ready(self):
+        _require(time.perf_counter() < self.task["work_deadline"], "work_deadline")
+        _require(_window(self.task["plan"], _now()), "outside_window")
+
+    def mark(self, kind, value):
+        try:
+            self.ready()
+            key = (kind, self.stage)
+            _require(key not in self.seen and self.stage is not None, "unexpected_sdk_repeat")
+            valid = self.stage == "login" if kind == "connection" else MESSAGE[self.stage] == value
+            _require(valid, "unexpected_sdk_message_or_reconnect")
+            seal(self.root / f"{self.stage}-{kind}.json", {"value": value, "clock": time.perf_counter()})
+            self.ready()
+            self.seen.add(key)
+        except Exception as exc:
+            self.violation = str(exc)
+            raise
+
+    def connect(self, event, args):
+        if event == "socket.connect":
+            if (self.task["plan"]["scope"] != "LIMITED_LIVE"
+                    or args[1] != ("public-api.baostock.com", 10030)):
+                self.violation = "unexpected_socket_destination"
+                raise ValueError(self.violation)
+            self.mark("connection", list(args[1]))
+        elif event in ("socket.sendto", "socket.getaddrinfo", "socket.gethostbyname",
+                       "socket.gethostbyname_ex"):
+            self.violation = "unexpected_socket_operation"
+            raise ValueError(self.violation)
+
+
+def _sdk(plan, gate):
+    # Check the wheel identity and installed Python files before importing the SDK.
+    dist = importlib.metadata.distribution("baostock")
+    _require(dist.version == CONTRACT["sdk_version"], "sdk_version_mismatch")
+    package = Path(dist.locate_file("baostock")).resolve()
+    from importlib.util import find_spec
+
+    spec = find_spec("baostock")
+    _require(spec and Path(spec.origin).resolve() == package / "__init__.py", "sdk_import_mismatch")
+    with ZipFile(_local_path(plan["sdk_wheel"])) as wheel:
+        files = {name for name in wheel.namelist() if name.startswith("baostock/") and name.endswith(".py")}
+        _require(files and files == {f.relative_to(package.parent).as_posix()
+                                     for f in package.rglob("*.py")}, "installed_sdk_file_set_mismatch")
+        _require(all((package.parent / name).read_bytes() == wheel.read(name) for name in files),
+                 "installed_sdk_bytes_mismatch")
+    import baostock
+    from baostock.common import context
+    from baostock.util import socketutil
+
+    send = socketutil.send_msg
+
+    def observed(message):
+        gate.mark("message", message.split("\x01", 2)[1])
+        return send(message)
+
+    socketutil.send_msg = observed
+
+    def close():
+        sock = getattr(context, "default_socket", None)
+        if sock is not None:
+            sock.close()
+
+    return dict(zip(("login", "calendar", "daily", "logout"), (
+        baostock.login, baostock.query_trade_dates, baostock.query_history_k_data_plus, baostock.logout,
+    ))), close
+
+
+def _fixture(value, gate):
+    _require(value["scope"] == "TEST_ONLY", "explicit_fixture_scope_required")
+
+    def call(**params):
+        step = value["steps"][gate.stage]
+        for event in step["events"]:
+            if event == "connect":
+                gate.mark("connection", "TEST_ONLY")
+            else:
+                gate.mark("message", event)
+        return step["returned"]
+
+    return dict.fromkeys(("login", "calendar", "daily", "logout"), call), lambda: None
+
+
+def _capture(root, task, io_factory, *, write=seal):
+    gate = Dispatch(root, task)
+    plan = task["plan"]
+    errors, sessions = [], None
+    logged_in = False
+    close = lambda: None
+    counts = dict.fromkeys(STAGES, 0)
+
+    def invoke(stage, function, params):
+        nonlocal logged_in
+        gate.ready()
+        gate.stage = stage
+        write(root / f"{stage}-call.json", {"parameters": params, "clock": time.perf_counter(),
+                                            "at": _now().isoformat()})
+        gate.ready()
+        counts[stage] += 1
+        result = function(**params)
+        returned = result if isinstance(result, dict) else {
+            "error_code": result.error_code, "error_msg": result.error_msg,
+            "fields": result.fields, "rows": result.data,
+        }
+        if stage == "login" and returned["error_code"] == "0":
+            logged_in = True
+        # Do not call ResultData.next/get_row_data: a full page can issue another request.
+        write(root / f"{stage}-return.json",
+              {**returned, "parameters": params, "representation": "SDK_RETURNED_UNMODIFIED",
+               "clock": time.perf_counter(), "at": _now().isoformat()})
+        gate.ready()
+        _require(stage != "login" or ("connection", stage) in gate.seen,
+                 "login_connection_not_observed")
+        _require(("message", stage) in gate.seen, "sdk_message_not_observed")
+        _require(not gate.violation, gate.violation)
+        _returned_ok(returned)
+        return returned
+
+    try:
+        gate.ready()
+        io, close = io_factory(gate)
+        invoke("login", io["login"], {})
+        sessions = _sessions(invoke("calendar", io["calendar"], _calendar_parameters(plan)), plan)
+        for code in CODES:
+            response = invoke(code, io["daily"], _daily_parameters(code, sessions))
+            _check_daily(response, code, sessions)
+    except Exception as exc:
+        errors.append(f"{gate.stage or 'prepare'}:{type(exc).__name__}:{exc}")
+    finally:
+        if logged_in and not gate.violation and _window(plan, _now()) and time.perf_counter() < task["work_deadline"]:
+            try:
+                invoke("logout", io["logout"], {})
+            except Exception as exc:
+                errors.append(f"logout:{type(exc).__name__}:{exc}")
+        try:
+            close()
+        except Exception as exc:
+            errors.append(f"socket_close:{type(exc).__name__}:{exc}")
+    if time.perf_counter() >= task["work_deadline"]:
+        errors.append("work_deadline")
+    result = {"errors": errors, "logical_calls": sum(counts.values()), "calls_by_stage": counts,
+              "observed_messages": sum(k == "message" for k, _ in gate.seen),
+              "observed_connections": sum(k == "connection" for k, _ in gate.seen),
+              "wire_packets": "UNKNOWN", "clock": time.perf_counter()}
+    seal(root / "worker-result.json", result)
+    return result
+
+
+def _worker(task):
+    root = _local_path(task["root"], directory=True)
+    intent = _read(root / "intent.json", task["intent_sha256"])
+    plan = intent["plan"]
+    _require(_validate(plan) == root and time.perf_counter() < intent["work_deadline"],
+             "worker_plan_or_deadline_mismatch")
+    if plan["scope"] == "LIMITED_LIVE":
+        _require(_read(task["plan_path"], intent["plan_sha256"], limit=65536) == plan and
+                 task["approval_sha256"] == intent["approval_sha256"], "worker_approval_binding_mismatch")
+        _approval(plan, intent["plan_sha256"], task["approval"], task["approval_sha256"])
+        factory = lambda gate: _sdk(plan, gate)
+    else:
+        fixture = _read(task["fixture"], intent["fixture_sha256"])
+        factory = lambda gate: _fixture(fixture, gate)
+
+    def setup(gate):
+        sys.addaudithook(gate.connect)
+        return factory(gate)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        _capture(root, intent, setup)
+    return {"ok": True}  # Transport success only; outcome is in the sealed worker record.
+
+
+def _clock(value, start, end):
+    _require(type(value) in (int, float) and math.isfinite(value) and start <= value < end,
+             "observed_clock_outside_budget")
+    return value
+
+
+def _replay(root, intent, report):
+    """Re-evaluate evidence; a worker success flag never certifies a batch."""
+    plan = intent["plan"]
+    _require(all(plan.get(k) == v and type(plan[k]) is type(v) for k, v in CONTRACT.items()),
+             "replay_plan_mismatch")
+    _require(plan["identity_status"] == dict.fromkeys(CODES, "SUPPORTED_STATIC"), "replay_identity_unproven")
+    start, work, hard = (intent[k] for k in ("start", "work_deadline", "hard_deadline"))
+    _require(math.isfinite(start) and work == start + 115 and hard == work + 5, "intent_deadline_invalid")
+    process = report["process"]
+    worker = _read(root / "worker-result.json") if "worker-result.json" in report["files"] else None
+    _require(process.get("ok") is True and process.get("cleanup_complete") is True and
+             process.get("pipes_closed") is True and process.get("tree_empty_observed") is True
+             and process.get("request_timed_out") is False
+             and process["io_deadline_monotonic"] == work and process["hard_deadline_monotonic"] == hard,
+             "process_or_cleanup_unconfirmed")
+    _clock(process["cleanup_ms"], 0, 5000)
+    _require(worker is not None and worker["errors"] == [] and worker["logical_calls"] == 8 and
+             worker["observed_messages"] == 8 and worker["observed_connections"] == 1,
+             "incomplete_or_failed_execution")
+    finished = _clock(worker["clock"], start, work)
+    sessions = None
+    previous = start
+    required = {"intent.json", "worker-result.json", "login-connection.json"}
+    for stage in STAGES:
+        names = [f"{stage}-{suffix}.json" for suffix in ("call", "message", "return")]
+        _require(set(names) <= set(report["files"]), "missing_stage_evidence")
+        required.update(names)
+        call, message, returned = (_read(root / name) for name in names)
+        dispatch_start = _clock(call["clock"], previous, work)
+        if stage == "login":
+            _require("login-connection.json" in report["files"], "missing_connection_evidence")
+            connection = _read(root / "login-connection.json")
+            endpoint = "TEST_ONLY" if plan["scope"] == "TEST_ONLY" else ["public-api.baostock.com", 10030]
+            _require(connection["value"] == endpoint, "connection_evidence_mismatch")
+            dispatch_start = _clock(connection["clock"], dispatch_start, work)
+        sent = _clock(message["clock"], dispatch_start, work)
+        previous = _clock(returned["clock"], sent, work)
+        _require(previous <= finished and message["value"] == MESSAGE[stage] and
+                 _window(plan, _stamp(call["at"])) and _stamp(call["at"]) <= _stamp(returned["at"])
+                 and _window(plan, _stamp(returned["at"]))
+                 and returned["representation"] == "SDK_RETURNED_UNMODIFIED", "stage_evidence_mismatch")
+        params = _calendar_parameters(plan) if stage == "calendar" else (
+            _daily_parameters(stage, sessions) if stage in CODES else {})
+        _require(call["parameters"] == returned["parameters"] == params, "sdk_parameters_mismatch")
+        _returned_ok(returned)
+        if stage == "calendar":
+            sessions = _sessions(returned, plan)
+        elif stage in CODES:
+            _check_daily(returned, stage, sessions)
+    _require(set(report["files"]) == required, "unexpected_stage_evidence")
+    return sessions
+
+
+def _files(root):
+    files = {}
+    for path in sorted(_local_path(root, directory=True).iterdir()):
+        if path.name in ("report.json", "confirmation.json"):
+            continue
+        attrs = _attributes(path)
+        _require(attrs is not None and not attrs & FILE_ATTRIBUTE_REPARSE_POINT,
+                 "local_evidence_entry_unconfirmed")
+        if not attrs & FILE_ATTRIBUTE_DIRECTORY:
+            files[path.name] = _sha(path)
+    return files
+
+
+def _conclusion(root, intent, report):
+    try:
+        return {"status": "COMPLETE", "trading_dates": _replay(root, intent, report)}
+    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+        return {"status": "FAILED", "reason": str(exc)}
+
+
+def verify(root, anchor):
+    root = _local_path(root, directory=True)
+    confirmation = _read(root / "confirmation.json", anchor)
+    report = _read(root / "report.json", confirmation["report_sha256"])
+    _require(report["files"] == _files(root), "batch_evidence_anchor_mismatch")
+    intent = _read(root / "intent.json", report["files"]["intent.json"])
+    _require(Path(intent["plan"]["output"]) == root and intent["plan"]["scope"] == confirmation["scope"],
+             "batch_scope_or_location_mismatch")
+    conclusion = _conclusion(root, intent, report)
+    if conclusion["status"] == "COMPLETE":
+        try:
+            worker = _read(root / "worker-result.json")
+            _clock(confirmation["observed_clock"], worker["clock"], intent["hard_deadline"])
+        except ValueError as exc:
+            conclusion = {"status": "FAILED", "reason": str(exc)}
+    _require(conclusion == confirmation["conclusion"], "execution_and_replay_disagree")
+    return {"scope": confirmation["scope"], **conclusion, "counts": report["counts"]}
+
+
+def execute(plan, plan_sha, *, plan_path=None, fixture=None, approval=None, approval_sha=None, started=None):
+    started = time.perf_counter() if started is None else started
+    root = _validate(plan)
+    _require(_window(plan, _now()), "outside_window")
+    if fixture:
+        _require(plan["scope"] == "TEST_ONLY" and not approval and not approval_sha and
+                 _read(fixture)["scope"] == "TEST_ONLY", "fixture_scope_mismatch")
+    else:
+        _require(plan["scope"] == "LIMITED_LIVE", "fixture_or_separate_approval_required")
+        _require(_read(plan_path, plan_sha, limit=65536) == plan, "live_plan_binding_mismatch")
+        _approval(plan, plan_sha, approval, approval_sha)
+    # One plan names exactly one output; even a crash or failed batch consumes it.
+    root.mkdir(exist_ok=False)
+    intent = {"plan": plan, "plan_sha256": plan_sha, "fixture_sha256": _sha(Path(fixture)) if fixture else None,
+              "approval_sha256": approval_sha, "start": started, "work_deadline": started + 115,
+              "hard_deadline": started + 120}
+    seal(root / "intent.json", intent)
+    task = {"root": str(root), "intent_sha256": _sha(root / "intent.json"), "fixture": fixture,
+            "plan_path": plan_path,
+            "approval": approval, "approval_sha256": approval_sha}
+    try:
+        process = run_probe_worker_process(task, 120000,
+            worker_command=[sys.executable, "-B", "-m", __name__ if __name__ != "__main__"
+                            else __spec__.name, "_worker"],
+            hard_deadline_monotonic=intent["hard_deadline"], bounded_cleanup_ms=5000,
+            strict_utf8=True, retain_streams=True)
+    except Exception as exc:
+        process = {"ok": False, "cleanup_complete": None, "error": f"{type(exc).__name__}:{exc}"}
+    files = _files(root)
+    worker = _read(root / "worker-result.json") if "worker-result.json" in files else {}
+    known_zero = ("pid" in process and process["pid"] is None and
+                  process.get("stage") in ("prepare", "startup") and process.get("cleanup_complete") is True)
+    counts = {k: worker.get(k, 0 if known_zero else None)
+              for k in ("logical_calls", "observed_messages", "observed_connections")}
+    counts["wire_packets"] = "UNKNOWN"
+    counts["durable_pre_dispatch_marks"] = {
+        kind: sum(f"{stage}-{kind}.json" in files for stage in STAGES)
+        for kind in ("call", "message", "connection")
+    }
+    report = {"files": files, "process": process, "counts": counts}
+    seal(root / "report.json", report)
+    conclusion = _conclusion(root, intent, report)
+    observed = time.perf_counter()
+    if conclusion["status"] == "COMPLETE" and not started <= observed < intent["hard_deadline"]:
+        conclusion = {"status": "FAILED", "reason": "observed_clock_outside_budget"}
+    # This write persists the already evaluated outcome; it is outside the sampled deadline.
+    seal(root / "confirmation.json", {"scope": plan["scope"], "conclusion": conclusion,
+                                     "observed_clock": observed, "report_sha256": _sha(root / "report.json")})
+    return {"scope": plan["scope"], **conclusion, "counts": counts,
+            "confirmation_sha256": _sha(root / "confirmation.json"),
+            "cleanup_complete": process.get("cleanup_complete")}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="describe",
+                        choices=("describe", "validate", "fixture", "execute", "verify", "_worker"))
+    parser.add_argument("--plan")
+    parser.add_argument("--plan-sha")
+    parser.add_argument("--fixture")
+    parser.add_argument("--approval")
+    parser.add_argument("--approval-sha")
+    parser.add_argument("--output")
+    parser.add_argument("--confirmation-sha")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "describe":
+            result = {"status": "NOT_AUTHORIZED", "logical_calls": 0, **CONTRACT}
+        elif args.action == "_worker":
+            raw = sys.stdin.buffer.read(MAX_BOUNDED_WORKER_INPUT_BYTES + 1)
+            _require(len(raw) <= MAX_BOUNDED_WORKER_INPUT_BYTES, "worker_input_byte_limit")
+            result = _worker(json.loads(raw.decode("utf-8", "strict")))
+        elif args.action == "verify":
+            _require(args.output and args.confirmation_sha, "external_confirmation_anchor_required")
+            result = verify(args.output, args.confirmation_sha)
+        else:
+            _require(args.plan and args.plan_sha, "external_plan_anchor_required")
+            plan = _read(args.plan, args.plan_sha, limit=65536)
+            if args.action == "validate":
+                path = _validate(plan)
+                _require(_attributes(path) is None, "output_occupied")
+                result = {"status": "PLAN_VALID_NOT_AUTHORIZED", "logical_calls": 0}
+            else:
+                _require((args.action == "fixture") == bool(args.fixture), "explicit_fixture_path_required")
+                result = execute(plan, args.plan_sha, plan_path=args.plan, fixture=args.fixture, approval=args.approval,
+                                 approval_sha=args.approval_sha, started=ENTRY_STARTED)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        result = {"status": "REJECTED_OR_UNCONFIRMED", "reason": str(exc)}
+    print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+    return 2 if result.get("status") in ("FAILED", "REJECTED_OR_UNCONFIRMED") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
