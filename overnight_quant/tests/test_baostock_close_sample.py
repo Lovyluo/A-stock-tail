@@ -1,6 +1,8 @@
 """Fixture-only regressions; the archived wheel is never loaded."""
 from datetime import timedelta
+from hashlib import sha256
 import json
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -64,6 +66,139 @@ def test_default_and_validate_do_not_enter_worker(tmp_path, example):
     exitcode, _ = _cli("execute", "--plan", plan_file, "--plan-sha", sample._sha(plan_file))
     assert exitcode == 2
     assert not (tmp_path / "unused").exists()
+
+
+def _ban_path_io(patch):
+    def forbidden(path, *args, **kwargs):
+        pytest.fail(f"path I/O before local classification: {path}")
+
+    for method in ("open", "stat", "lstat", "resolve", "exists", "is_file", "is_dir", "read_bytes", "mkdir"):
+        patch.setattr(Path, method, forbidden)
+
+
+@pytest.mark.parametrize("path", [
+    r"\\review.invalid\share\plan.json", "//review.invalid/share/plan.json",
+    r"\\?\UNC\review.invalid\share\plan.json", r"\\?\D:\plan.json", r"\\.\D:\plan.json",
+    "plan.json", "D:plan.json", r"\plan.json", r"D:\safe\..\plan.json",
+    r"D:\plan.json:stream", r"D:\NUL.json", "D:\\folder.\\plan.json",
+])
+def test_validate_rejects_non_local_syntax_before_path_io(path, monkeypatch, capsys):
+    def forbidden(value):
+        pytest.fail(f"unexpected drive or attribute probe: {value}")
+
+    with monkeypatch.context() as patch:
+        _ban_path_io(patch)
+        for method in ("_dos_device", "_drive_type", "_attributes"):
+            patch.setattr(sample, method, forbidden)
+        result = sample.main(["validate", "--plan", path, "--plan-sha", "0" * 64])
+
+    assert result == 2
+    assert json.loads(capsys.readouterr().out)["reason"].startswith("local_")
+
+
+@pytest.mark.parametrize(("device", "drive_type", "probes"), [
+    (r"\Device\LanmanRedirector\share", 4, ["mapping"]),
+    ("", 0, ["mapping"]),
+    (r"\??\C:\substituted", 3, ["mapping"]),
+    (r"\Device\HarddiskVolume1", 4, ["mapping", "type"]),
+    (r"\Device\HarddiskVolume1", 0, ["mapping", "type"]),
+])
+def test_validate_rejects_mapped_or_unknown_drive_before_entry_io(device, drive_type, probes, monkeypatch):
+    visits = []
+
+    def mapping(drive):
+        assert drive == "R:"
+        visits.append("mapping")
+        return device
+
+    def classify(root):
+        assert root == "R:\\"
+        visits.append("type")
+        return drive_type
+
+    def forbidden(path):
+        pytest.fail(f"attribute probe on unverified drive: {path}")
+
+    with monkeypatch.context() as patch:
+        _ban_path_io(patch)
+        patch.setattr(sample, "_dos_device", mapping)
+        patch.setattr(sample, "_drive_type", classify)
+        patch.setattr(sample, "_attributes", forbidden)
+        assert sample.main(["validate", "--plan", r"R:\plan.json", "--plan-sha", "0" * 64]) == 2
+    assert visits == probes
+
+
+@pytest.mark.parametrize("field", ["sdk_wheel", "output"])
+@pytest.mark.parametrize("location", ["unc", "mapped", "unknown", "reparse", "unreadable"])
+def test_embedded_paths_are_guarded_before_io(field, location, example, monkeypatch):
+    plan, _, _ = example
+    unsafe = {
+        "unc": "//review.invalid/share/unprobed",
+        "mapped": r"R:\unprobed",
+        "unknown": r"S:\unprobed",
+        "reparse": r"D:\local-to-network\unprobed",
+        "unreadable": r"D:\not-confirmed\unprobed",
+    }
+    plan.update(scope="LIMITED_LIVE", sdk_wheel=r"D:\must-not-open.whl")
+    plan[field] = unsafe[location]
+    mapping = {"R:": r"\Device\LanmanRedirector\share", "S:": ""}
+    visited = []
+
+    def attrs(path):
+        visited.append(path.name)
+        assert path.name not in ("unprobed", "must-not-open.whl")
+        if path.name == "local-to-network":
+            return sample.FILE_ATTRIBUTE_DIRECTORY | sample.FILE_ATTRIBUTE_REPARSE_POINT
+        if path.name == "not-confirmed":
+            raise PermissionError("simulated metadata error")
+        return None if path.name in ("unused", ".git") else sample.FILE_ATTRIBUTE_DIRECTORY
+
+    with monkeypatch.context() as patch:
+        _ban_path_io(patch)
+        patch.setattr(sample, "_dos_device", lambda drive: mapping.get(drive, r"\Device\HarddiskVolume1"))
+        patch.setattr(sample, "_drive_type", lambda root: 3)
+        patch.setattr(sample, "_attributes", attrs)
+        with pytest.raises((ValueError, PermissionError)):
+            sample._validate(plan)
+
+    if location in ("reparse", "unreadable"):
+        assert visited[-1] == ("local-to-network" if location == "reparse" else "not-confirmed")
+
+
+def test_plan_and_replay_do_not_traverse_reparse_ancestor(monkeypatch):
+    seen = []
+
+    def attrs(path):
+        seen.append(path.name)
+        assert path.name == "local-to-network"
+        return sample.FILE_ATTRIBUTE_DIRECTORY | sample.FILE_ATTRIBUTE_REPARSE_POINT
+
+    with monkeypatch.context() as patch:
+        _ban_path_io(patch)
+        patch.setattr(sample, "_dos_device", lambda drive: r"\Device\HarddiskVolume1")
+        patch.setattr(sample, "_drive_type", lambda root: 3)
+        patch.setattr(sample, "_attributes", attrs)
+        assert sample.main(["validate", "--plan", r"D:\local-to-network\deep\plan.json",
+                            "--plan-sha", "0" * 64]) == 2
+        assert sample.main(["verify", "--output", r"D:\local-to-network\deep",
+                            "--confirmation-sha", "0" * 64]) == 2
+    assert seen == ["local-to-network", "local-to-network"]
+
+
+def test_validate_accepts_local_plan_wheel_and_fresh_output(tmp_path, example, monkeypatch, capsys):
+    plan, _, _ = example
+    wheel = tmp_path / "test-only.whl"
+    wheel.write_bytes(b"TEST_ONLY; validate hashes without importing SDK")
+    monkeypatch.setattr(sample, "WHEEL_SHA", sha256(wheel.read_bytes()).hexdigest())
+    plan.update(scope="LIMITED_LIVE", sdk_wheel=wheel.as_posix(), output=Path(plan["output"]).as_posix())
+    plan_file = tmp_path / "plan.json"
+    anchor = _write(plan_file, plan)
+    assert sample.main(["validate", "--plan", plan_file.as_posix(), "--plan-sha", anchor]) == 0
+    assert json.loads(capsys.readouterr().out)["logical_calls"] == 0
+    assert not Path(plan["output"]).exists()
+    (tmp_path / ".git").write_text("TEST_ONLY worktree marker", encoding="utf-8")
+    assert sample.main(["validate", "--plan", plan_file.as_posix(), "--plan-sha", anchor]) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "output_must_be_outside_repository"
 
 
 @pytest.mark.parametrize("bad", ["identity", "pool", "window", "date", "sdk", "budget"])

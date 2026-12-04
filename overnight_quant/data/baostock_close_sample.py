@@ -7,14 +7,17 @@ ENTRY_STARTED = time.perf_counter()
 
 import argparse
 import contextlib
+import ctypes
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import importlib.metadata
 import json
 import math
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import re
+from stat import FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT
 import subprocess
 import sys
 from zipfile import ZipFile
@@ -26,7 +29,6 @@ from overnight_quant.data.probe_worker_process import (
 )
 
 VERSION = "baostock_research_close_sample_v1"
-ROOT = Path(__file__).resolve().parents[2]
 CN = timezone(timedelta(hours=8))
 POOL_SHA = "b902b5cf0d7bc1fc2703e5d80f6863348ab26e58b19e58eb6cb6b9d04627f9b1"
 # Each entry is a separate static disclosure match, not an interpretation of market.
@@ -57,12 +59,66 @@ def _require(condition, reason):
         raise ValueError(reason)
 
 
+def _dos_device(drive):
+    target = ctypes.create_unicode_buffer(4096)
+    if ctypes.windll.kernel32.QueryDosDeviceW(drive, target, len(target)):
+        return target.value
+    return ""
+
+
+def _drive_type(root):
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def _attributes(path):
+    # GetFileAttributesW inspects the final entry, not the target of a link.
+    get_attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+    get_attributes.restype = ctypes.c_uint32
+    value = get_attributes(str(path))
+    if value == 0xffffffff:
+        error = ctypes.get_last_error()
+        if error == 2:  # ERROR_FILE_NOT_FOUND; missing parent is not an allowed leaf.
+            return None
+        raise ctypes.WinError(error)
+    return value
+
+
+def _local_path(value, *, directory=False, allow_missing_leaf=False):
+    """Accept only absolute paths on direct, fixed Windows volumes."""
+    _require(os.name == "nt", "local_path_not_supported_on_this_platform")
+    parsed = re.fullmatch(r"([A-Za-z]:)[\\/](.+)", os.fspath(value))
+    _require(parsed is not None, "local_absolute_drive_path_required")
+    drive, tail = parsed.groups()
+    parts = re.split(r"[\\/]", tail)
+    _require(all(part and not part.endswith((".", " "))
+                 and not re.search(r'[:*?"<>|\x00-\x1f]', part)
+                 and not PureWindowsPath(part).is_reserved() for part in parts),
+             "local_path_component_invalid")
+    # Inspect the DOS device mapping before probing even the drive root.
+    _require(re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+", _dos_device(drive), re.IGNORECASE),
+             "local_direct_volume_required")
+    _require(_drive_type(drive + "\\") == 3, "local_fixed_drive_required")
+
+    path = Path(drive + "\\")
+    for index, part in enumerate(parts):
+        path /= part
+        leaf = index == len(parts) - 1
+        attrs = _attributes(path)
+        if attrs is None and leaf and allow_missing_leaf:
+            return path
+        _require(attrs is not None, "local_path_component_missing")
+        _require(not attrs & FILE_ATTRIBUTE_REPARSE_POINT, "local_reparse_point_rejected")
+        _require(bool(attrs & FILE_ATTRIBUTE_DIRECTORY) == (directory or not leaf),
+                 "local_path_type_mismatch")
+    return path
+
+
 def _sha(path):
-    return sha256(path.read_bytes()).hexdigest()
+    return sha256(_local_path(path).read_bytes()).hexdigest()
 
 
 def _read(path, expected=None, *, limit=1_048_576):
-    with Path(path).open("rb") as stream:
+    with _local_path(path).open("rb") as stream:
         raw = stream.read(limit + 1)
     _require(len(raw) <= limit, "evidence_byte_limit")
     if expected is not None:
@@ -99,18 +155,16 @@ def _validate(plan):
     day = _day(plan["run_date"])
     start, end = (_stamp(plan[k]) for k in ("window_start", "window_end"))
     _require(start < end and start.date() == end.date() == day, "plan_window_invalid")
-    output = Path(plan["output"])
-    _require(output.is_absolute() and output == output.resolve() and output.parent.is_dir()
-             and not any((p / ".git").exists() for p in output.parents)
-             and not output.as_posix().startswith("//"), "output_must_be_outside_repository")
+    output = _local_path(plan["output"], directory=True, allow_missing_leaf=True)
+    # Only the directory entry matters, even if .git itself is a reparse point.
+    _require(all(_attributes(p / ".git") is None for p in output.parents),
+             "output_must_be_outside_repository")
     _require(re.fullmatch("[a-f0-9]{40}", plan["approved_sha"]), "plan_code_invalid")
     _require(plan["identity_status"] == dict.fromkeys(CODES, "SUPPORTED_STATIC"),
              "five_identities_required")
     _require(plan["scope"] in ("TEST_ONLY", "LIMITED_LIVE"), "plan_scope_invalid")
     if plan["scope"] == "LIMITED_LIVE":
-        wheel = Path(plan["sdk_wheel"])
-        _require(wheel.is_absolute() and wheel.is_file() and _sha(wheel) == WHEEL_SHA,
-                 "sdk_wheel_anchor_mismatch")
+        _require(_sha(plan["sdk_wheel"]) == WHEEL_SHA, "sdk_wheel_anchor_mismatch")
     else:
         _require(plan["sdk_wheel"] is None, "fixture_cannot_load_sdk")
     return output
@@ -131,7 +185,9 @@ def _approval(plan, plan_sha, path, anchor):
     _require(set(auth) == set(expected) | {"approval_reference"} and
              all(type(auth[k]) is type(v) and auth[k] == v for k, v in expected.items()),
              "approval_scope_mismatch")
-    _check_approval_reference(LOCAL_PERMIT_SCHEMA, auth["approval_reference"], plan["approved_sha"])
+    ref = auth["approval_reference"]
+    _local_path(ref["local_original_path"])
+    _check_approval_reference(LOCAL_PERMIT_SCHEMA, ref, plan["approved_sha"])
     _require(_stamp(auth["approval_reference"]["operator_check"]["checked_at"]) <= _now(),
              "approval_check_in_future")
     _code_matches(plan["approved_sha"])
@@ -229,7 +285,7 @@ def _sdk(plan, gate):
 
     spec = find_spec("baostock")
     _require(spec and Path(spec.origin).resolve() == package / "__init__.py", "sdk_import_mismatch")
-    with ZipFile(plan["sdk_wheel"]) as wheel:
+    with ZipFile(_local_path(plan["sdk_wheel"])) as wheel:
         files = {name for name in wheel.namelist() if name.startswith("baostock/") and name.endswith(".py")}
         _require(files and files == {f.relative_to(package.parent).as_posix()
                                      for f in package.rglob("*.py")}, "installed_sdk_file_set_mismatch")
@@ -338,7 +394,7 @@ def _capture(root, task, io_factory, *, write=seal):
 
 
 def _worker(task):
-    root = Path(task["root"])
+    root = _local_path(task["root"], directory=True)
     intent = _read(root / "intent.json", task["intent_sha256"])
     plan = intent["plan"]
     _require(_validate(plan) == root and time.perf_counter() < intent["work_deadline"],
@@ -421,8 +477,16 @@ def _replay(root, intent, report):
 
 
 def _files(root):
-    return {p.name: _sha(p) for p in sorted(root.iterdir()) if p.is_file()
-            and p.name not in ("report.json", "confirmation.json")}
+    files = {}
+    for path in sorted(_local_path(root, directory=True).iterdir()):
+        if path.name in ("report.json", "confirmation.json"):
+            continue
+        attrs = _attributes(path)
+        _require(attrs is not None and not attrs & FILE_ATTRIBUTE_REPARSE_POINT,
+                 "local_evidence_entry_unconfirmed")
+        if not attrs & FILE_ATTRIBUTE_DIRECTORY:
+            files[path.name] = _sha(path)
+    return files
 
 
 def _conclusion(root, intent, report):
@@ -433,12 +497,12 @@ def _conclusion(root, intent, report):
 
 
 def verify(root, anchor):
-    root = Path(root).resolve()
+    root = _local_path(root, directory=True)
     confirmation = _read(root / "confirmation.json", anchor)
     report = _read(root / "report.json", confirmation["report_sha256"])
     _require(report["files"] == _files(root), "batch_evidence_anchor_mismatch")
     intent = _read(root / "intent.json", report["files"]["intent.json"])
-    _require(intent["plan"]["output"] == str(root) and intent["plan"]["scope"] == confirmation["scope"],
+    _require(Path(intent["plan"]["output"]) == root and intent["plan"]["scope"] == confirmation["scope"],
              "batch_scope_or_location_mismatch")
     conclusion = _conclusion(root, intent, report)
     if conclusion["status"] == "COMPLETE":
@@ -531,7 +595,7 @@ def main(argv=None):
             plan = _read(args.plan, args.plan_sha, limit=65536)
             if args.action == "validate":
                 path = _validate(plan)
-                _require(not path.exists(), "output_occupied")
+                _require(_attributes(path) is None, "output_occupied")
                 result = {"status": "PLAN_VALID_NOT_AUTHORIZED", "logical_calls": 0}
             else:
                 _require((args.action == "fixture") == bool(args.fixture), "explicit_fixture_path_required")

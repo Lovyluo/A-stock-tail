@@ -29,6 +29,8 @@
 
 计划以描述输出的合同行为为准，去掉输出状态 `status` 和 `logical_calls`，加上 `run_date`（ISO 日期）、北京时间 `window_start/window_end`、获审 `approved_sha`、仓外全新绝对 `output`、`scope`、`sdk_wheel` 和五股 `identity_status`。静态核对支持的每股为 `SUPPORTED_STATIC`；其他状态拒绝。用独立保存的计划、确认 SHA-256 核对，不能重算被改文件替代锚点。无确认或清理不明一律不视为成功。
 
+文件操作仅支持 Windows 直接映射到本地固定卷的绝对盘符路径。入口先检查盘符和各级目录项属性，不解析链接目标。UNC、映射网络盘、替代盘符、相对路径、设备路径、特殊路径组件、重解析点以及无法确认的路径一律拒绝；输出仅允许最后一级尚未创建，仍须在仓库外。默认描述无需输入路径。使用不会被其他进程并发改链或重映射的受控目录；逐级检查不提供对并发路径替换的原子保护。
+
 隔离测试使用 `scope=TEST_ONLY`、`sdk_wheel=null`，用 `fixture --plan ... --plan-sha ... --fixture ...` 和专项测试临时材料。真实执行只接受 `LIMITED_LIVE`、隔离环境的已核验 0.9.4 wheel 及相符的安装文件。执行入口为 `execute --plan $plan --plan-sha $planSha --approval $approval --approval-sha $approvalSha`；当前没有许可。用于本次研究的批准绑定完整计划 SHA、固定代码、实际用户原文及人工核对；复用既有本地引用完整性检查，不创建默认可执行示例。哈希不是认证或上游授权。
 
 ## DRAFT_NOT_AUTHORIZED（用户另批）
