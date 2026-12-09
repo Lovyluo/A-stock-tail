@@ -45,7 +45,9 @@ def render(st):
     }
     </style>""", unsafe_allow_html=True)
     st.caption("历史来源线索 · 非当前热点或买卖参考")
+    from overnight_quant.ui.frozen_close_research import render as render_prices
     from overnight_quant.ui.ths_history_clues import render as render_clues
+    render_prices(st)
     render_clues(st)
 
     with st.expander("历史结构归属 · 非热点"):
