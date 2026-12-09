@@ -12,28 +12,34 @@ import pytest
 from overnight_quant.data import baostock_close_sample as sample
 
 
-@pytest.fixture
-def example(tmp_path):
+def _example(tmp_path, contract):
     now = sample._now()
-    plan = {**sample.CONTRACT, "run_date": str(now.date()),
+    codes = contract["codes"]
+    messages = {"login": "00", "calendar": "33", **dict.fromkeys(codes, "95"), "logout": "02"}
+    plan = {**contract, "run_date": str(now.date()),
             "window_start": now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
             "window_end": now.replace(hour=23, minute=59, second=59, microsecond=999999).isoformat(),
             "output": str(tmp_path / "unused"), "scope": "TEST_ONLY", "sdk_wheel": None,
-            "approved_sha": "a" * 40, "identity_status": dict.fromkeys(sample.CODES, "SUPPORTED_STATIC")}
+            "approved_sha": "a" * 40, "identity_status": dict.fromkeys(codes, "SUPPORTED_STATIC")}
     start = now.date() - timedelta(days=120)
     calendar = [[str(start + timedelta(days=i)), "1" if (start + timedelta(days=i)).weekday() < 5 else "0"]
                 for i in range(120)]
     dates = [d for d, flag in calendar if flag == "1"][-21:]
     steps = {
-        stage: {"events": (["connect"] if stage == "login" else []) + [sample.MESSAGE[stage]],
+        stage: {"events": (["connect"] if stage == "login" else []) + [message],
                 "returned": {"error_code": "0", "error_msg": "", "fields": [], "rows": []}}
-        for stage in sample.STAGES
+        for stage, message in messages.items()
     }
     steps["calendar"]["returned"].update(fields=["calendar_date", "is_trading_day"], rows=calendar)
-    for code in sample.CODES:
+    for code in codes:
         steps[code]["returned"].update(fields=sample.FIELDS.split(","),
                                        rows=[[day, code, "3.12", "2", ""] for day in dates])
     return plan, {"scope": "TEST_ONLY", "steps": steps}, dates
+
+
+@pytest.fixture
+def example(tmp_path):
+    return _example(tmp_path, sample.CONTRACT)
 
 
 def _write(path, value):
@@ -354,3 +360,80 @@ def test_replay_rejects_over_budget_confirmation_even_if_reanchored(tmp_path, ex
     anchor = _write(root / "confirmation.json", confirmation)
     with pytest.raises(ValueError, match="execution_and_replay_disagree"):
         sample.verify(root, anchor)
+
+
+def test_quantum_description_and_four_code_replay(tmp_path):
+    codes = ("sh.603038", "sz.000521", "sz.000555", "sz.002076")
+    described, draft = _cli("describe", "--contract", sample.QUANTUM_VERSION)
+    assert described == 0 and draft["logical_calls"] == 0 and draft["status"] == "NOT_AUTHORIZED"
+    assert draft["codes"] == list(codes) and draft["max_sdk_calls"] == draft["max_sdk_messages"] == 7
+    fixture = _example(tmp_path, sample.QUANTUM_CONTRACT)
+    plan, response, dates = fixture
+    response["steps"][codes[-1]]["returned"]["rows"][0][-1] = "0"
+    response["steps"][sample.CODES[0]] = response["steps"][codes[0]]
+    rc, result = _run(tmp_path, fixture)
+    assert rc == 0 and result["status"] == "COMPLETE" and result["cleanup_complete"] is True
+    assert result["trading_dates"] == dates and len(dates) == 21
+    assert [result["counts"][k] for k in ("logical_calls", "observed_messages", "observed_connections")] == [7, 7, 1]
+    root = Path(plan["output"])
+    assert {p.name[:-12] for p in root.glob("*.*-return.json")} == set(codes)
+    assert sample._read(root / f"{codes[-1]}-return.json")["rows"][0] == [dates[0], codes[-1], "3.12", "2", "0"]
+    rc, replay = _cli("verify", "--output", root, "--confirmation-sha", result["confirmation_sha256"])
+    assert rc == 0 and replay["scope"] == "TEST_ONLY" and replay["counts"] == result["counts"]
+    assert replay["trading_dates"] == dates
+
+
+@pytest.mark.parametrize("field", ["substitution", "extra", "legacy_schema", "pool_anchor", "identity", "call_limit"])
+def test_quantum_plan_rejects_scope_changes_before_dispatch(tmp_path, field):
+    fixture = _example(tmp_path, sample.QUANTUM_CONTRACT)
+    plan, _, _ = fixture
+    if field == "substitution":
+        plan["codes"] = [*sample.QUANTUM_CODES[:-1], sample.CODES[0]]
+    elif field == "extra":
+        plan["codes"] = [*sample.QUANTUM_CODES, sample.CODES[0]]
+    elif field == "legacy_schema":
+        plan["schema"] = sample.VERSION
+    elif field == "pool_anchor":
+        plan["research_pool_sha256"] = sample.POOL_SHA
+    elif field == "identity":
+        plan["identity_status"][sample.QUANTUM_CODES[-1]] = "UNKNOWN"
+    else:
+        plan["max_sdk_calls"] = 8
+    assert _run(tmp_path, fixture)[0] == 2
+    assert not Path(plan["output"]).exists()
+
+
+def test_quantum_rejects_legacy_approval_even_if_plan_sha_matches(monkeypatch):
+    legacy = {
+        "schema": sample.VERSION, "status": "USER_APPROVED", "plan_sha256": "a" * 64,
+        "purpose": "PERSONAL_INTERNAL_HISTORICAL_CLOSE_EVIDENCE",
+        "source_use_basis": "UNKNOWN", "known_use_constraint": "NO_KNOWN_PROHIBITION",
+        "acknowledges_unknown_basis": True, "non_public": True, "single_use": True,
+        "no_access_control_bypass": True, "approval_reference": {},
+    }
+    monkeypatch.setattr(sample, "_read", lambda *args, **kwargs: legacy)
+    with pytest.raises(ValueError, match="approval_scope_mismatch"):
+        sample._approval(sample.QUANTUM_CONTRACT, "a" * 64, "test-only", "b" * 64)
+
+
+@pytest.mark.parametrize("bad", ["missing_date", "extra_page", "reconnect"])
+def test_quantum_fourth_response_failure_never_replays_complete(tmp_path, bad):
+    fixture = _example(tmp_path, sample.QUANTUM_CONTRACT)
+    plan, response, _ = fixture
+    last = sample.QUANTUM_CODES[-1]
+    step = response["steps"][last]
+    if bad == "missing_date":
+        step["returned"]["rows"].pop()
+    else:
+        step["events"].append("95" if bad == "extra_page" else "connect")
+    rc, result = _run(tmp_path, fixture)
+    assert rc == 2 and result["status"] == "FAILED" and result["cleanup_complete"] is True
+    assert result["counts"]["observed_connections"] == 1
+    root = Path(plan["output"])
+    if bad == "missing_date":
+        assert len(sample._read(root / f"{last}-return.json")["rows"]) == 20
+    else:
+        assert result["counts"]["observed_messages"] == 6
+        assert not (root / "logout-call.json").exists()
+    rc, replay = _cli("verify", "--output", root, "--confirmation-sha", result["confirmation_sha256"])
+    assert rc == 2 and replay["status"] == "FAILED" and replay["counts"] == result["counts"]

@@ -40,8 +40,6 @@ IDENTITIES = (
     (33, "002144", "宏达高科", "sz.002144"),
 )
 CODES = tuple(row[3] for row in IDENTITIES)
-STAGES = ("login", "calendar", *CODES, "logout")
-MESSAGE = dict(zip(STAGES, ("00", "33", *("95",) * 5, "02")))
 FIELDS = "date,code,close,adjustflag,tradestatus"
 WHEEL_SHA = "0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8"
 CONTRACT = {
@@ -52,6 +50,25 @@ CONTRACT = {
     "adjustflag": "2", "work_seconds": 115, "cleanup_seconds": 5,
     "max_sdk_calls": 8, "max_sdk_messages": 8, "max_tcp_connect_attempts": 1,
 }
+QUANTUM_VERSION = "baostock_research_quantum_close_sample_v2"
+QUANTUM_CODES = ("sh.603038", "sz.000521", "sz.000555", "sz.002076")
+QUANTUM_CONTRACT = {
+    **CONTRACT, "schema": QUANTUM_VERSION, "codes": list(QUANTUM_CODES),
+    "research_pool_sha256": "ea9741b976e3431afb3e4fe478ba9b76f10bd99b69b9fca0f09c80a4f359cd67",
+    "max_sdk_calls": 7, "max_sdk_messages": 7,
+}
+
+
+def _contract(version):
+    if version == VERSION:
+        return CONTRACT
+    if version == QUANTUM_VERSION:
+        return QUANTUM_CONTRACT
+    raise ValueError("unknown_close_sample_contract")
+
+
+def _messages(contract):
+    return {"login": "00", "calendar": "33", **dict.fromkeys(contract["codes"], "95"), "logout": "02"}
 
 
 def _require(condition, reason):
@@ -147,10 +164,11 @@ def _window(plan, stamp):
 
 
 def _validate(plan):
+    contract = _contract(plan.get("schema"))
     extra = {"run_date", "window_start", "window_end", "output", "approved_sha",
              "identity_status", "scope", "sdk_wheel"}
-    _require(set(plan) == set(CONTRACT) | extra, "invalid_plan_fields")
-    _require(all(type(plan[k]) is type(v) and plan[k] == v for k, v in CONTRACT.items()),
+    _require(set(plan) == set(contract) | extra, "invalid_plan_fields")
+    _require(all(type(plan[k]) is type(v) and plan[k] == v for k, v in contract.items()),
              "plan_contract_mismatch")
     day = _day(plan["run_date"])
     start, end = (_stamp(plan[k]) for k in ("window_start", "window_end"))
@@ -160,8 +178,8 @@ def _validate(plan):
     _require(all(_attributes(p / ".git") is None for p in output.parents),
              "output_must_be_outside_repository")
     _require(re.fullmatch("[a-f0-9]{40}", plan["approved_sha"]), "plan_code_invalid")
-    _require(plan["identity_status"] == dict.fromkeys(CODES, "SUPPORTED_STATIC"),
-             "five_identities_required")
+    _require(plan["identity_status"] == dict.fromkeys(contract["codes"], "SUPPORTED_STATIC"),
+             "five_identities_required" if contract is CONTRACT else "four_identities_required")
     _require(plan["scope"] in ("TEST_ONLY", "LIMITED_LIVE"), "plan_scope_invalid")
     if plan["scope"] == "LIMITED_LIVE":
         _require(_sha(plan["sdk_wheel"]) == WHEEL_SHA, "sdk_wheel_anchor_mismatch")
@@ -177,7 +195,7 @@ def _approval(plan, plan_sha, path, anchor):
 
     _require(bool(path and anchor), "separate_user_approval_required")
     auth = _read(path, anchor, limit=65536)
-    expected = {"schema": VERSION, "status": "USER_APPROVED", "plan_sha256": plan_sha,
+    expected = {"schema": plan["schema"], "status": "USER_APPROVED", "plan_sha256": plan_sha,
                 "purpose": "PERSONAL_INTERNAL_HISTORICAL_CLOSE_EVIDENCE",
                 "source_use_basis": "UNKNOWN", "known_use_constraint": "NO_KNOWN_PROHIBITION",
                 "acknowledges_unknown_basis": True, "non_public": True, "single_use": True,
@@ -243,6 +261,7 @@ class Dispatch:
 
     def __init__(self, root, task):
         self.root, self.task = root, task
+        self.messages = _messages(_contract(task["plan"]["schema"]))
         self.stage, self.seen, self.violation = None, set(), None
 
     def ready(self):
@@ -253,8 +272,8 @@ class Dispatch:
         try:
             self.ready()
             key = (kind, self.stage)
-            _require(key not in self.seen and self.stage is not None, "unexpected_sdk_repeat")
-            valid = self.stage == "login" if kind == "connection" else MESSAGE[self.stage] == value
+            _require(key not in self.seen and self.stage in self.messages, "unexpected_sdk_repeat")
+            valid = self.stage == "login" if kind == "connection" else self.messages[self.stage] == value
             _require(valid, "unexpected_sdk_message_or_reconnect")
             seal(self.root / f"{self.stage}-{kind}.json", {"value": value, "clock": time.perf_counter()})
             self.ready()
@@ -279,7 +298,7 @@ class Dispatch:
 def _sdk(plan, gate):
     # Check the wheel identity and installed Python files before importing the SDK.
     dist = importlib.metadata.distribution("baostock")
-    _require(dist.version == CONTRACT["sdk_version"], "sdk_version_mismatch")
+    _require(dist.version == plan["sdk_version"], "sdk_version_mismatch")
     package = Path(dist.locate_file("baostock")).resolve()
     from importlib.util import find_spec
 
@@ -334,7 +353,7 @@ def _capture(root, task, io_factory, *, write=seal):
     errors, sessions = [], None
     logged_in = False
     close = lambda: None
-    counts = dict.fromkeys(STAGES, 0)
+    counts = dict.fromkeys(gate.messages, 0)
 
     def invoke(stage, function, params):
         nonlocal logged_in
@@ -368,7 +387,7 @@ def _capture(root, task, io_factory, *, write=seal):
         io, close = io_factory(gate)
         invoke("login", io["login"], {})
         sessions = _sessions(invoke("calendar", io["calendar"], _calendar_parameters(plan)), plan)
-        for code in CODES:
+        for code in _contract(plan["schema"])["codes"]:
             response = invoke(code, io["daily"], _daily_parameters(code, sessions))
             _check_daily(response, code, sessions)
     except Exception as exc:
@@ -426,9 +445,12 @@ def _clock(value, start, end):
 def _replay(root, intent, report):
     """Re-evaluate evidence; a worker success flag never certifies a batch."""
     plan = intent["plan"]
-    _require(all(plan.get(k) == v and type(plan[k]) is type(v) for k, v in CONTRACT.items()),
+    contract = _contract(plan.get("schema"))
+    messages = _messages(contract)
+    codes = contract["codes"]
+    _require(all(plan.get(k) == v and type(plan[k]) is type(v) for k, v in contract.items()),
              "replay_plan_mismatch")
-    _require(plan["identity_status"] == dict.fromkeys(CODES, "SUPPORTED_STATIC"), "replay_identity_unproven")
+    _require(plan["identity_status"] == dict.fromkeys(codes, "SUPPORTED_STATIC"), "replay_identity_unproven")
     start, work, hard = (intent[k] for k in ("start", "work_deadline", "hard_deadline"))
     _require(math.isfinite(start) and work == start + 115 and hard == work + 5, "intent_deadline_invalid")
     process = report["process"]
@@ -439,14 +461,15 @@ def _replay(root, intent, report):
              and process["io_deadline_monotonic"] == work and process["hard_deadline_monotonic"] == hard,
              "process_or_cleanup_unconfirmed")
     _clock(process["cleanup_ms"], 0, 5000)
-    _require(worker is not None and worker["errors"] == [] and worker["logical_calls"] == 8 and
-             worker["observed_messages"] == 8 and worker["observed_connections"] == 1,
+    _require(worker is not None and worker["errors"] == [] and
+             worker["logical_calls"] == contract["max_sdk_calls"] and
+             worker["observed_messages"] == contract["max_sdk_messages"] and worker["observed_connections"] == 1,
              "incomplete_or_failed_execution")
     finished = _clock(worker["clock"], start, work)
     sessions = None
     previous = start
     required = {"intent.json", "worker-result.json", "login-connection.json"}
-    for stage in STAGES:
+    for stage in messages:
         names = [f"{stage}-{suffix}.json" for suffix in ("call", "message", "return")]
         _require(set(names) <= set(report["files"]), "missing_stage_evidence")
         required.update(names)
@@ -460,17 +483,17 @@ def _replay(root, intent, report):
             dispatch_start = _clock(connection["clock"], dispatch_start, work)
         sent = _clock(message["clock"], dispatch_start, work)
         previous = _clock(returned["clock"], sent, work)
-        _require(previous <= finished and message["value"] == MESSAGE[stage] and
+        _require(previous <= finished and message["value"] == messages[stage] and
                  _window(plan, _stamp(call["at"])) and _stamp(call["at"]) <= _stamp(returned["at"])
                  and _window(plan, _stamp(returned["at"]))
                  and returned["representation"] == "SDK_RETURNED_UNMODIFIED", "stage_evidence_mismatch")
         params = _calendar_parameters(plan) if stage == "calendar" else (
-            _daily_parameters(stage, sessions) if stage in CODES else {})
+            _daily_parameters(stage, sessions) if stage in codes else {})
         _require(call["parameters"] == returned["parameters"] == params, "sdk_parameters_mismatch")
         _returned_ok(returned)
         if stage == "calendar":
             sessions = _sessions(returned, plan)
-        elif stage in CODES:
+        elif stage in codes:
             _check_daily(returned, stage, sessions)
     _require(set(report["files"]) == required, "unexpected_stage_evidence")
     return sessions
@@ -551,7 +574,7 @@ def execute(plan, plan_sha, *, plan_path=None, fixture=None, approval=None, appr
               for k in ("logical_calls", "observed_messages", "observed_connections")}
     counts["wire_packets"] = "UNKNOWN"
     counts["durable_pre_dispatch_marks"] = {
-        kind: sum(f"{stage}-{kind}.json" in files for stage in STAGES)
+        kind: sum(f"{stage}-{kind}.json" in files for stage in _messages(_contract(plan["schema"])))
         for kind in ("call", "message", "connection")
     }
     report = {"files": files, "process": process, "counts": counts}
@@ -579,10 +602,13 @@ def main(argv=None):
     parser.add_argument("--approval-sha")
     parser.add_argument("--output")
     parser.add_argument("--confirmation-sha")
+    parser.add_argument("--contract", choices=(VERSION, QUANTUM_VERSION),
+                        help="Contract to describe; execution is bound by the plan schema.")
     args = parser.parse_args(argv)
     try:
+        _require(not args.contract or args.action == "describe", "contract_flag_describe_only")
         if args.action == "describe":
-            result = {"status": "NOT_AUTHORIZED", "logical_calls": 0, **CONTRACT}
+            result = {"status": "NOT_AUTHORIZED", "logical_calls": 0, **_contract(args.contract or VERSION)}
         elif args.action == "_worker":
             raw = sys.stdin.buffer.read(MAX_BOUNDED_WORKER_INPUT_BYTES + 1)
             _require(len(raw) <= MAX_BOUNDED_WORKER_INPUT_BYTES, "worker_input_byte_limit")
