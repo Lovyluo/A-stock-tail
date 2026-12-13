@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 from contextlib import chdir
-from unittest.mock import patch
 
 import pytest
 
@@ -76,11 +75,67 @@ def test_failure_diagnostic_keeps_stage_evidence_not_authorization_or_raw(tmp_pa
 
 def run_controller(args, env, root, timeout):
     from overnight_quant.data.probe_worker_process import run_probe_worker_process
-    with patch.dict(os.environ, env), chdir(root):
-        result = run_probe_worker_process({}, int(timeout*1000), worker_command=args,
-            retain_streams=True, bounded_cleanup_ms=500)
+
+    # Do not rewrite inherited variables: on Windows, Python's putenv of "" deletes the native entry.
+    changes = {key: value for key, value in env.items() if os.environ.get(key) != value}
+    overrides_of_empty = [key for key in changes if os.environ.get(key) == '']
+    native_empty = []
+    if os.name == 'nt' and overrides_of_empty:
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        buffer = ctypes.create_unicode_buffer(1)
+        for key in overrides_of_empty:
+            ctypes.set_last_error(0)
+            if kernel.GetEnvironmentVariableW(key, buffer, 1) == 0 and ctypes.get_last_error() == 0:
+                native_empty.append(key)
+    try:
+        with pytest.MonkeyPatch.context() as environment, chdir(root):
+            for key, value in changes.items():
+                environment.setenv(key, value)
+            result = run_probe_worker_process({}, int(timeout*1000), worker_command=args,
+                retain_streams=True, bounded_cleanup_ms=500)
+    finally:
+        for key in native_empty:
+            if not kernel.SetEnvironmentVariableW(key, ''):
+                raise ctypes.WinError(ctypes.get_last_error())
     assert result['cleanup_complete'] and result['tree_empty_observed'], result
     return subprocess.CompletedProcess(args, result['returncode'], result['stdout'].encode(), result['stderr'].encode())
+
+
+def test_run_controller_restores_empty_environment_for_inheriting_children():
+    # A fresh process can start with real empty Windows variables, unlike os.environ assignment.
+    script = """
+from pathlib import Path
+import json
+import os
+import subprocess
+import sys
+from unittest.mock import patch
+
+from overnight_quant.data import probe_worker_process
+from overnight_quant.tests.test_phase118_controller_identity import run_controller
+
+def inherited():
+    program = ('import json, os; print(json.dumps([os.getenv("PHASE118_UNCHANGED_EMPTY"), '
+               'os.getenv("CONTROLLER_IDENTITY_TEST_SPEC"), os.getenv("PHASE118_TEMPORARY")]))')
+    return json.loads(subprocess.check_output([sys.executable, '-B', '-c', program]))
+
+assert inherited() == ['', '', None]
+
+def worker(*args, **kwargs):
+    assert inherited() == ['', 'fixture', 'yes']
+    return dict(cleanup_complete=True, tree_empty_observed=True, returncode=0, stdout='', stderr='')
+
+with patch.object(probe_worker_process, 'run_probe_worker_process', worker):
+    run_controller([], dict(os.environ, CONTROLLER_IDENTITY_TEST_SPEC='fixture',
+                           PHASE118_TEMPORARY='yes'), Path.cwd(), 1)
+assert inherited() == ['', '', None]
+"""
+    env = dict(os.environ, PHASE118_UNCHANGED_EMPTY='', CONTROLLER_IDENTITY_TEST_SPEC='')
+    env.pop('PHASE118_TEMPORARY', None)
+    child = subprocess.run([sys.executable, '-B', '-c', script], cwd=ROOT, env=env,
+                           check=False, capture_output=True, text=True, timeout=10)
+    assert child.returncode == 0, child.stderr
 
 
 def run_probe(tmp_path, shell, *, outer=False, differential=False, fault='', form='absolute', runtime_shape='venv-or-base'):
@@ -120,7 +175,7 @@ def run_probe(tmp_path, shell, *, outer=False, differential=False, fault='', for
     elif form == 'reordered':
         args.remove('--network')
         args.append('--network')
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(inject), str(ROOT)]),
+    env = dict(PYTHONPATH=os.pathsep.join([str(inject), str(ROOT)]),
                CONTROLLER_IDENTITY_TEST_SPEC=str(spec_path))
     if outer and outer != 'python-text':
         # Deliberately supported double-quoted invocation: shell text is not a Python controller.
@@ -256,7 +311,7 @@ def test_actual_cli_live_inspection_to_test_only_READY_GO(case, monkeypatch, cap
         harness=str(FIXTURES/'t31_environment_behavior_harness.ps1'), temp=str(temp),
         network_log=str(c['tmp']/'network.json'))
     spec_path = c['tmp'] / 'capture-spec.json'; spec_path.write_text(json.dumps(spec))
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(inject),str(ROOT)]),
+    env = dict(PYTHONPATH=os.pathsep.join([str(inject),str(ROOT)]),
                CONTROLLER_IDENTITY_TEST_SPEC=str(spec_path))
     args = [sys.executable,str(entry),*cli_args]
     text = '& ' + subprocess.list2cmdline(args) + '; exit $LASTEXITCODE'
