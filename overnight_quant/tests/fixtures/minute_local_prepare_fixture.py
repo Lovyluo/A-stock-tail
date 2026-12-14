@@ -14,6 +14,7 @@ from overnight_quant.data import minute_local_prepare_worker as worker
 MODE = sys.argv[1] if len(sys.argv) > 1 else "complete"
 DIRECTORY = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 TASK = None
+TRACE = None
 COUNTS = {"external_network_attempts": 0, "connect": 0, "handshake": 0, "bars": 0}
 
 
@@ -84,6 +85,9 @@ class SocketFixture:
 
 def configure(task, guard):
     global TASK
+    if TRACE:
+        TRACE.mark("identity.passed")
+        TRACE.mark("configure.enter")
     TASK = task
     if DIRECTORY:
         (DIRECTORY / "worker.pid").write_text(str(os.getpid()))
@@ -94,8 +98,14 @@ def configure(task, guard):
             raise AssertionError("external network forbidden by fixture")
 
     sys.addaudithook(external_guard)
+    if TRACE:
+        TRACE.mark("configure.import.mootdx.config")
     import mootdx.config as config
+    if TRACE:
+        TRACE.mark("configure.import.tdxpy.base_socket_client")
     import tdxpy.base_socket_client as base
+    if TRACE:
+        TRACE.mark("configure.imports.done")
     config.CONF = task["config"]["path"]
     base.TrafficStatSocket = SocketFixture
     # Explicit synthetic wall-time axis, monotonic deadlines are never changed.
@@ -107,10 +117,15 @@ def configure(task, guard):
             socket.getaddrinfo("test-only.invalid", 80)
         except RuntimeError:
             pass
+    if TRACE:
+        TRACE.mark("configure.done")
 
 
 def before_ready(task, guard):
     if MODE == "ready_timeout":
+        if TRACE:
+            TRACE.mark("before_ready.enter")
+            TRACE.mark("ready_timeout.inject")
         time.sleep(30)
 
 
@@ -142,9 +157,18 @@ original_audit = worker.NetworkBoundary.audit
 def fixture_audit(self, event, args):
     if permit["helpers"] and event == "subprocess.Popen":
         return
+    if TRACE and event == "subprocess.Popen":
+        return TRACE.audit(original_audit, self, event, args)
     return original_audit(self, event, args)
 
 
 worker.NetworkBoundary.audit = fixture_audit
+if MODE == "ready_timeout" and DIRECTORY:
+    try:
+        from phase112_diagnostics import ReadyTrace
+        TRACE = ReadyTrace(DIRECTORY)
+        TRACE.observe(worker)
+    except Exception:
+        TRACE = None
 raise SystemExit(worker.main(_test={"configure": configure, "before_ready": before_ready,
                                   "ready": ready, "after_capture": after_capture}))
