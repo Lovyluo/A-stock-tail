@@ -2,14 +2,36 @@
 from html import escape
 
 from overnight_quant.data import frozen_close_research as research
+from overnight_quant.data.relative_group import Outcome, association, evaluate
 from overnight_quant.data.theme_changes import member
-from overnight_quant.data.theme_relative_strength import association
 from overnight_quant.ui import frozen_close_research as prices
 
 
 def signed(value):
     text = research.percent(value)
     return "+" + text if value > 0 and text != "0.00%" else text
+
+
+def structure(st, theme, days):
+    result = evaluate(theme, days)
+    a, b, c = theme.members
+    count = len(a | b)
+    if result.outcome == Outcome.NO_CONTINUITY:
+        title = "成员缺乏延续"
+        detail = (f"前两份合计 {count} 个来源对象，重合 {len(a & b)} 个。"
+                  "没有同一成员贯穿三份，无人满足关联延续这一必要条件。未做价格比较。")
+    elif result.outcome == Outcome.INVALID:
+        title, detail = "材料核验失败", "不进行组内比较。"
+    elif not a or not b or not c:
+        title, detail = "关联证据不足", "部分样本未见该标签，不能据此判断成员退出。"
+    elif count < 3:
+        title, detail = "比较对象不足", f"前两份合计 {count} 个来源对象，不足 3 个，不计算组内相对表现。"
+    else:
+        title = "价格证据不足"
+        detail = (f"前两份合计 {count} 个来源对象，贯穿三份："
+                  + "、".join(f"{name} {code}" for _, code, name in sorted(theme.common))
+                  + "。缺少经身份核对的整组可比价格，暂不能判断是否符合历史条件。")
+    st.html(f'<div class="tc-line rs-structure"><b>{title}</b><br>{escape(detail)}</div>')
 
 
 def summary(st, theme, days, observations, note):
@@ -22,7 +44,8 @@ def summary(st, theme, days, observations, note):
     def names(items):
         return "、".join(escape(row.source[2]) for row in items) or "无"
 
-    selected = names(row for row in rows if not row.missing)
+    hits = [row for row in rows if not row.missing]
+    selected = names(hits) if hits else "完整比较后，暂无符合条件的对象"
     st.html(f'<div class="tc-fact">关联与相对表现均延续<br><strong style="font-size:22px">{selected}</strong>'
             '<br>三份均有关联，两段均上涨且严格高于各段四股中位数。</div>')
     for label in ("相对表现改善", "相对表现减弱"):

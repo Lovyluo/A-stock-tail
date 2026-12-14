@@ -127,10 +127,39 @@ def test_switch_and_failure_never_reuse_price_results(monkeypatch, tmp_path):
     assert CODES[2] in _charts(app)[0].proto.spec
     app.text_input[0].set_value("另一主题").run()
     assert not _charts(app) and not app.exception
+    assert any("价格证据不足" in el.proto.body for el in app.get("html"))
     app.text_input[0].set_value(theme.label).run()
     assert CODES[0] in _charts(app)[0].proto.spec
     study["securities"][0]["endpoints"].pop()
     app.run()
     assert not _charts(app) and "未通过核对" in app.info[0].value
     assert not any("rs-row" in el.proto.body for el in app.get("html"))
+    assert not app.exception and not any(guard.business_attempts.values())
+
+
+def test_structure_without_prices_and_no_hits(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    theme, study, *_ = sample(monkeypatch, changes=(-4, -3, -2, -1))
+    assert not any(not r.missing for r in compare(theme, study, DAYS).values())
+    samples = [[row(f"{i:06d}", reason="换人") for i in pair]
+               for pair in ((1, 2), (3, 4), (2, 4))]
+    selection, catalog, _ = fixtures(monkeypatch, samples, ui.DECEMBER)
+    changed, = themes.load_group(selection, catalog).themes
+    guard = AppTestNetworkGuard(monkeypatch)
+    app = AppTest.from_string("""
+import streamlit as st
+from overnight_quant.ui import theme_relative_strength as view
+from overnight_quant.data.theme_relative_strength import compare
+t, days, study, changed = st.session_state.inputs
+if st.checkbox("切换"):
+    view.structure(st, changed, days)
+else:
+    view.summary(st, t, days, compare(t, study, days), "示例")
+""", default_timeout=15)
+    app.session_state.inputs = (theme, DAYS, study, changed)
+    app.run()
+    assert any("完整比较后，暂无符合条件" in el.proto.body for el in app.get("html"))
+    app.checkbox[0].check().run()
+    output = "".join(el.proto.body for el in app.get("html"))
+    assert "成员缺乏延续" in output and "未做价格比较" in output and "完整比较后" not in output
     assert not app.exception and not any(guard.business_attempts.values())
