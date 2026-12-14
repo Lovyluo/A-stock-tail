@@ -6,7 +6,9 @@ import os
 import re
 
 from overnight_quant.data.theme_changes import load_group, member
+from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.ui import frozen_close_research as prices
+from overnight_quant.ui import theme_relative_strength as relative
 from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches
 
 # Only these reviewed groups and their adjacent pairs are offered, never a date picker
@@ -212,18 +214,25 @@ def _price_scope(study, theme, report):
             else f"已有价格研究覆盖固定{count}股，仅代表本次研究对象。")
 
 
-def _prices(st, theme, report, scope):
+def _prices(st, theme, report, scope, days):
     raw = os.environ.get(prices.QUANTUM_CONFIG)
-    days = [h["request_target_date"] for h in report.histories]
-    if not raw or theme.label != "量子科技" or days[:2] != list(DECEMBER)[:2]:
+    dates = [h["request_target_date"] for h in report.histories]
+    if not raw or theme.label != "量子科技" or dates[:2] != list(DECEMBER)[:2]:
+        _detail(st, theme, report, days)
         st.caption("价格研究 · 暂无可比材料")
         return
     try:
         study = prices.load_quantum(raw)
         note = _price_scope(study, theme, report)
-    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        observations = compare(theme, study, dates) if dates == list(DECEMBER) else None
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError):
+        _detail(st, theme, report, days)
         st.info("独立价格材料未通过核对，暂无可比材料。")
         return
+    if observations:
+        relative.summary(st, theme, dates, observations, note)
+        return study, observations
+    _detail(st, theme, report, days)
     st.write(note)
     st.caption("价格统计不代表整个题材，归因也不代表公司确认。")
     if st.toggle("查看独立四股历史价格研究", key=f"tc_prices:{scope}"):
@@ -280,8 +289,11 @@ def render(st):
         theme = _picker(st, report, scope)
     if theme:
         with right:
-            _detail(st, theme, report, days)
-            _prices(st, theme, report, scope)
+            comparison = _prices(st, theme, report, scope, days)
+        if comparison:
+            relative.render(st, theme, report, scope, *comparison)
+            with st.expander("题材提及范围与成员变化"):
+                _detail(st, theme, report, days)
     with st.expander("统计口径与核验详情"):
         st.caption("同一份同一标签按来源组合去重，保留完整原文。相对前份新见包括再次出现。"
                    "数量和占比严格同向才判扩大或收缩。未见不补零。"
