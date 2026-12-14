@@ -1,4 +1,5 @@
 """A single offline research section on the existing homepage."""
+from datetime import datetime
 from html import escape
 import json
 import os
@@ -6,6 +7,8 @@ import os
 from overnight_quant.data import frozen_close_research as research
 
 CONFIG = "FROZEN_PRICE_RESEARCH_INPUTS"
+QUANTUM_CONFIG = "FROZEN_QUANTUM_RESEARCH_INPUTS"
+QUANTUM_TITLE = "量子科技原文标签下的四股历史比较"
 DISCLOSURES = {
     "sh.600280": "2026-11-27 公告披露 11-24 至 11-26 异常波动，不作当前风险判断。",
     "sh.603030": "2026-11-20 公告及交易所披露用于核对代码与简称，未逐日验证历史简称。",
@@ -15,15 +18,18 @@ DISCLOSURES = {
 }
 
 
-def _config(raw):
+def _config(raw, *, quantum=False):
     value = json.loads(raw)
-    if (not isinstance(value, dict) or set(value) != {"capture_dir", "analysis_path", "pool_path"}
+    fields = {"capture_dir", "analysis_path", "pool_path"}
+    if quantum:
+        fields.add("verification_path")
+    if (not isinstance(value, dict) or set(value) != fields
             or any(not isinstance(p, str) or not p for p in value.values())):
         raise ValueError("frozen_research_config_invalid")
     return value
 
 
-def _chart(st, code, points, normalized):
+def _chart(st, code, points, normalized, *, batch=research.BATCH_ID):
     import altair as alt
 
     values = [{"date": row["date"][5:], "index": float(level), "close": row["close"],
@@ -38,11 +44,11 @@ def _chart(st, code, points, normalized):
             tooltip=[alt.Tooltip("date:O", title="日期"), alt.Tooltip("index:Q", title="标准化值", format=".2f"),
                      alt.Tooltip("close:N", title="前复权收盘原值"), alt.Tooltip("status:N", title="状态原值")],
         ).properties(height=225, title=f"{code} · 21 个收盘点")
-    st.altair_chart(chart, width="stretch", theme="streamlit", key=f"frozen_close_chart:{code}")
+    st.altair_chart(chart, width="stretch", theme="streamlit", key=f"frozen_close_chart:{batch}:{code}")
 
 
-def render(st):
-    st.subheader("历史价格表现研究")
+def _render_legacy(st):
+    st.subheader("历史价格表现研究 · 旧五股")
     raw = os.environ.get(CONFIG)
     if not raw:
         st.caption("尚未配置已封存的五股价格批次，不展示替代数据。")
@@ -103,3 +109,109 @@ def render(st):
         st.json({"价格批次": study["batch"], "价格取得起止": study["obtained_at"],
                  "价格确认SHA-256": research.CONFIRMATION_SHA, "原收盘材料SHA-256": stock["source_sha256"],
                  "已核验区间变化SHA-256": research.ANALYSIS_SHA, "题材池SHA-256": research.sealed.POOL_SHA})
+
+
+def _time(value):
+    return datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _group_table(st, securities):
+    headers = ("证券", "C5", "C10", "C20", "最大回撤", "较样本高点")
+    rows = []
+    for stock in securities:
+        identity = escape(stock["identity"].split(".")[-1])
+        metrics = "".join(f"<td>{research.percent(stock['metrics'][key])}</td>" for key in research.GROUP_METRICS)
+        rows.append(f"<tr><th scope='row'>{escape(stock['name'])}<small>{identity}</small></th>{metrics}</tr>")
+    headings = "".join(f"<th scope='col'>{name}</th>" for name in headers)
+    st.html("""
+      <style>
+      .oq-close-group {width:100%; table-layout:fixed; font-size:0.875rem; margin:0; border-collapse:collapse;}
+      .oq-close-group th, .oq-close-group td {text-align:right; padding:0.42rem 0.35rem;
+        border-bottom:1px solid #8885; overflow-wrap:anywhere;}
+      .oq-close-group th:first-child {text-align:left; width:25%;}
+      .oq-close-group small {display:block; font-weight:normal;}
+      .oq-close-group td {font-variant-numeric:tabular-nums;}
+      @media (max-width:550px) {
+        .oq-close-group {font-size:0.72rem;}
+        .oq-close-group th, .oq-close-group td {padding:0.4rem 0.14rem;}
+        .oq-close-group th:first-child {width:24%;}
+      }
+      </style>
+    """ + f"<table class='oq-close-group' aria-label='四股历史收盘比较'><thead><tr>{headings}</tr></thead>"
+          + f"<tbody>{''.join(rows)}</tbody></table>")
+
+
+def _group_summary(st, securities):
+    summary = research.group_extrema(securities)
+    labels = {"C5": "C5 最高", "C10": "C10 最高", "C20": "C20 最高",
+              "max_close_drawdown": "样本内最大收盘回撤最小"}
+    facts = [f"- {labels[metric]}：**{'、'.join(names)}** {research.percent(value)}"
+             for metric, (value, names) in summary.items()]
+    st.markdown("**本组 · 本窗口**\n\n" + "\n".join(facts))
+    if len({frozenset(names) for _, names in summary.values()}) > 1:
+        st.caption("本组不同指标指向的对象不完全相同，不合成排名。")
+
+
+def _render_quantum(st, raw):
+    st.subheader(QUANTUM_TITLE)
+    try:
+        if len(raw) > 8192:
+            raise ValueError("frozen_research_config_too_large")
+        study = research.load_quantum_study(**_config(raw, quantum=True))
+    except (KeyError, OSError, TypeError, ValueError, ArithmeticError) as exc:
+        st.info("四股封存资料未通过核验，不显示本组摘要、比较或曲线。")
+        with st.expander("四股证据与维护详情"):
+            st.text(str(exc))
+        return
+    stocks = study["securities"]
+    dates = study["dates"]
+    received = sorted(stock["received_at"] for stock in stocks)
+    st.markdown(f"**价格截至 {study['D']}（D）** · 共同 21 个收盘点 · 前复权参数 2")
+    st.caption(f"价格实际取得（北京时间）：{_time(received[0])} 至 {_time(received[-1])}")
+    st.markdown("**四股范围**：" + "、".join(stock["name"] for stock in stocks))
+    st.caption(f"来源依据：THS 两份历史样本中精确原文标签「{study['label']}」的来源组合并集。"
+               "覆盖未知，不是完整概念成分或实时热点。")
+    st.caption("归因标记日期与实际取得（北京时间）："
+               + "；".join(f"{day} → {_time(at)}" for day, at in study["attribution_dates"]))
+    _group_summary(st, stocks)
+    _group_table(st, stocks)
+    st.caption(f"C5/C10/C20 分别自 {dates[-6]}、{dates[-11]}、{dates[0]} 至 D。"
+               "回撤及样本高点仅按这 21 个收盘点，不是盘中回撤或历史最高价。")
+
+    codebook = {stock["identity"]: stock for stock in stocks}
+    code = st.selectbox("收盘曲线证券", tuple(codebook),
+                        format_func=lambda key: f"{codebook[key]['name']} · {key}",
+                        key=f"frozen_close:{study['batch']}")
+    stock = codebook[code]
+    _chart(st, code, stock["endpoints"], stock["path"]["normalized"], batch=study["batch"])
+    st.caption("首点 = 100；只连接本批前复权收盘点，不表示盘中路径或实际交易价。")
+    st.markdown("**逐股归因与公司披露**")
+    for item in stocks:
+        with st.expander(f"{item['name']} · {item['identity']}"):
+            st.markdown("**来源归因原文**")
+            for row in item["attribution"]:
+                st.caption(f"归因标记 {row['row_date_raw']} · 实际取得 {_time(row['acquired_at'])} · 源行 {row['source_row']}")
+                st.markdown('<p style="white-space:pre-wrap;overflow-wrap:anywhere">'
+                            + escape(row["reason_raw"]) + "</p>", unsafe_allow_html=True)
+            st.markdown("**已有公司披露**")
+            st.caption("披露及适用日期：" + item["disclosure_dates"].replace(" effective", "（生效）"))
+            st.write(item["disclosure"])
+            st.markdown(" · ".join(f"[披露 {i}]({url})" for i, url in enumerate(item["disclosure_sources"], 1)))
+    st.caption("样本未提及不等于退潮；价格变化不证明相关业务受益。"
+               "四股状态语义 UNKNOWN；当前风险与可交易性未核验。")
+    with st.expander("四股证据与维护详情"):
+        st.json({"价格批次": study["batch"], "确认SHA-256": research.QUANTUM_CONFIRMATION_SHA,
+                 "独立核验SHA-256": research.QUANTUM_VERIFICATION_SHA,
+                 "比较SHA-256": research.QUANTUM_ANALYSIS_SHA,
+                 "题材池SHA-256": research.sealed.QUANTUM_CONTRACT["research_pool_sha256"],
+                 "原收盘材料SHA-256": {item["identity"]: item["source_sha256"] for item in stocks}})
+
+
+def render(st):
+    quantum = os.environ.get(QUANTUM_CONFIG)
+    if quantum is not None:
+        selected = st.radio("价格研究批次", ["四股同组", "旧五股历史"], horizontal=True, key="frozen_price_batch")
+        if selected == "四股同组":
+            _render_quantum(st, quantum)
+            return
+    _render_legacy(st)

@@ -1,4 +1,4 @@
-"""Read-only projections of the separately confirmed five-stock close batch."""
+"""Read-only projections of separately confirmed historical close batches."""
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -9,6 +9,11 @@ BATCH_ID = "live-five-close-20261208-1150"
 CONFIRMATION_SHA = "ca8145e41a07ac4c96ec339afeb809ce4c5746258c61e482f3607908684c9f5a"
 ANALYSIS_SHA = "965129adf03afb2aa3e936f89756158ca9a82f4612755ce54e955a163bae19fb"
 WINDOWS = ("C5", "C10", "C20")
+QUANTUM_BATCH = "quantum-four-close-live-20261210-1340"
+QUANTUM_CONFIRMATION_SHA = "02cef1e9a2a21bd6aab4a7e175a688869f87bd65d6412eac58f42a877249f381"
+QUANTUM_VERIFICATION_SHA = "4f636feeb94a3a64f8ddf366248a8191ffc4696367ffaf5012ebd7c610350ea5"
+QUANTUM_ANALYSIS_SHA = "f47f0185d459b81cba1d627193a106a1f9ec4e045497e08b919cee8b16d0ee56"
+GROUP_METRICS = (*WINDOWS, "max_close_drawdown", "D_relative_to_sample_high")
 
 
 def percent(pct):
@@ -106,3 +111,85 @@ def load_study(capture_dir, analysis_path, pool_path):
         })
     return {"batch": BATCH_ID, "D": dates[-1], "dates": dates,
             "obtained_at": analysis["obtained_at_beijing"], "batch_times": batch_times, "securities": securities}
+
+
+def group_extrema(securities):
+    """Compare exact values and retain every tied member in the frozen order."""
+    result = {}
+    for metric in GROUP_METRICS[:-1]:
+        choose = min if metric == "max_close_drawdown" else max
+        value = choose(row["metrics"][metric] for row in securities)
+        result[metric] = (value, tuple(row["name"] for row in securities if row["metrics"][metric] == value))
+    return result
+
+
+def load_quantum_study(capture_dir, analysis_path, pool_path, verification_path):
+    from overnight_quant.data.ths_history_clues import load_history
+
+    capture = sealed._local_path(capture_dir, directory=True)
+    replay = sealed.verify(str(capture), QUANTUM_CONFIRMATION_SHA)
+    date_series = replay["trading_dates"]
+    confirmation = sealed._read(capture / "confirmation.json", QUANTUM_CONFIRMATION_SHA)
+    report = sealed._read(capture / "report.json", confirmation["report_sha256"])
+    proof = sealed._read(verification_path, QUANTUM_VERIFICATION_SHA)
+    pool_sha = sealed.QUANTUM_CONTRACT["research_pool_sha256"]
+    pool = sealed._read(pool_path, pool_sha)
+    analysis = sealed._read(analysis_path, QUANTUM_ANALYSIS_SHA)
+    codes = sealed.QUANTUM_CODES
+    if (replay["status"] != "COMPLETE" or replay["scope"] != "LIMITED_LIVE"
+            or len(date_series) != 21 or proof["replay"] != replay
+            or proof["confirmed_cleanup"] is not True or proof["sealed_evidence_files"] != report["files"]
+            or proof["confirmation_sha256"] != QUANTUM_CONFIRMATION_SHA
+            or proof["report_sha256"] != confirmation["report_sha256"]
+            or analysis["confirmation_sha256"] != QUANTUM_CONFIRMATION_SHA
+            or analysis["verification_sha256"] != QUANTUM_VERIFICATION_SHA
+            or analysis["pool_sha256"] != pool_sha or analysis["common_trading_dates"] != date_series
+            or analysis["D"] != date_series[-1] or analysis["state_semantics"] != "UNKNOWN"
+            or analysis["source_tag"] != pool["selected_label"]["label"]
+            or tuple(row["sdk_code"] for row in pool["objects"]) != codes
+            or tuple(row["code"] for row in analysis["results"]) != codes
+            or tuple(row["requested_code"] for row in proof["row_results"]) != codes):
+        raise ValueError("quantum_study_identity_mismatch")
+    batches = {}
+    for day, source in pool["sample_batches"].items():
+        history = load_history(sealed._local_path(source["anchor_index"]), source["anchor_sha256"])
+        if (history["batch_id"] != source["batch_id"] or history["request_target_date"] != day
+                or history["response_completed_at"] != source["responded_at"]):
+            raise ValueError("quantum_attribution_batch_mismatch")
+        batches[history["batch_id"]] = (day, history["response_completed_at"],
+                                        {row["record_id"]: row for row in history["records"]})
+
+    members = []
+    for obj, checked, learned in zip(pool["objects"], proof["row_results"], analysis["results"], strict=True):
+        code = obj["sdk_code"]
+        path = f"{code}-return.json"
+        anchor = report["files"][path]
+        raw = sealed._read(capture / path, anchor)
+        sealed._check_daily(raw, code, date_series)
+        points = [dict(zip(raw["fields"], row, strict=True)) for row in sorted(raw["rows"], key=lambda r: r[0])]
+        if (points != learned["endpoints"] or anchor != checked["returned_sha256"]
+                or anchor != learned["source_sha256"] or raw["at"] != learned["captured_at_beijing"]
+                or obj["source_records"] != learned["ths_source_records"]):
+            raise ValueError("quantum_study_evidence_mismatch")
+        for row in obj["source_records"]:
+            day, at, records = batches[row["batch_id"]]
+            original = records[row["record_id"]]
+            if (any(row[key] != value for key, value in original.items())
+                    or row["row_date_raw"] != day or row["acquired_at"] != at):
+                raise ValueError("quantum_attribution_record_mismatch")
+        computed = close_path(date_series, [row["close"] for row in points])
+        values = computed["normalized"]
+        exact = {f"C{n}": 100 * (values[-1] / values[-n-1] - 1) for n in (5, 10, 20)}
+        exact["max_close_drawdown"] = computed["maximum_drawdown"]["pct"]
+        exact["D_relative_to_sample_high"] = computed["relative_to_high"]["pct"]
+        if any(Fraction(*map(int, learned["metrics"][key]["pct_exact"])) != value for key, value in exact.items()):
+            raise ValueError("quantum_study_arithmetic_mismatch")
+        members.append({
+            "identity": code, "name": obj["source_combination"]["name"], "received_at": raw["at"],
+            "endpoints": points, "path": computed, "metrics": exact, "attribution": obj["source_records"],
+            "disclosure": obj["disclosure_note"], "disclosure_dates": obj["identity_evidence_period"],
+            "disclosure_sources": obj["official_sources"], "source_sha256": anchor,
+        })
+    return {"batch": QUANTUM_BATCH, "dates": date_series, "D": date_series[-1],
+            "label": pool["selected_label"]["label"], "securities": members,
+            "attribution_dates": [(day, at) for day, at, _ in batches.values()]}

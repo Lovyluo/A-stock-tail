@@ -1078,3 +1078,19 @@ def test_run_dashboard_launches_streamlit_with_shell_false(monkeypatch):
     assert captured["args"][:3] == [sys.executable, "-m", "streamlit"]
     assert "overnight_quant" in str(captured["args"][-1])
     assert captured["kwargs"]["shell"] is False
+
+
+def test_dashboard_initial_sidebar_adapts_to_viewport():
+    import ast
+
+    path = Path(__file__).resolve().parents[1] / "ui" / "dashboard.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    config_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "set_page_config"
+    ]
+    assert len(config_calls) == 1
+    keywords = {kw.arg: ast.literal_eval(kw.value) for kw in config_calls[0].keywords}
+    assert keywords["initial_sidebar_state"] == "auto"

@@ -1939,7 +1939,7 @@ def main() -> None:
         print("UI_DEPENDENCY_MISSING: please run pip install -r requirements-ui.txt")
         return
 
-    st.set_page_config(page_title="Overnight Quant Dashboard", layout="wide", initial_sidebar_state="expanded")
+    st.set_page_config(page_title="Overnight Quant Dashboard", layout="wide", initial_sidebar_state="auto")
     workspace = st.sidebar.radio("工作区", ["热点与核心股 · 证据", "历史/离线观察", "全天短线观察 · 演示", "捕获批次观察", "原有研究工作台"], index=0, key="workspace_mode")
     if workspace == "热点与核心股 · 证据":
         from overnight_quant.ui.hotspot_core import render
