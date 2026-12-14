@@ -44,10 +44,21 @@ def render(st):
         overflow-wrap: anywhere;
     }
     </style>""", unsafe_allow_html=True)
-    st.caption("历史来源线索 · 非当前热点或买卖参考")
+    from overnight_quant.ui import theme_changes
     from overnight_quant.ui.frozen_close_research import render as render_prices
     from overnight_quant.ui.ths_history_clues import render as render_clues
-    render_prices(st)
+    if theme_changes.configured():
+        view = st.radio("历史研究", ["题材变化", "价格研究", "归因浏览"],
+                        horizontal=True, key="historical_research_view", label_visibility="collapsed")
+        if view == "题材变化":
+            theme_changes.render(st)
+            return
+        if view == "价格研究":
+            render_prices(st)
+            return
+    else:
+        render_prices(st)
+    st.caption("历史来源线索 · 非当前热点或买卖参考")
     render_clues(st)
 
     with st.expander("历史结构归属 · 非热点"):

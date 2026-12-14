@@ -1,0 +1,291 @@
+"""Historical label observation on the existing dashboard."""
+from datetime import datetime
+from hashlib import sha256
+from html import escape
+import os
+import re
+
+from overnight_quant.data.theme_changes import load_group, member
+from overnight_quant.ui import frozen_close_research as prices
+from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches
+
+# Only these reviewed groups and their adjacent pairs are offered, never a date picker
+# spanning unrelated captures. Paths and trusted digests still come from the catalog.
+DECEMBER = {day: f"ths-date-{day.replace('-', '')}-01"
+            for day in ("2026-12-07", "2026-12-08", "2026-12-09")}
+MOVES = ("提及范围扩大", "提及范围收缩", "数量占比反向")
+
+
+def configured():
+    try:
+        return bool(set(DECEMBER.values()).intersection(_configured_batches()))
+    except (TypeError, ValueError):
+        return True  # Show a rejection, not a different successful study.
+
+
+def _groups(batches):
+    choices = {}
+    for group in (DECEMBER, MULTI_DAY_BATCHES):
+        if group is not DECEMBER and not set(group.values()).intersection(batches):
+            continue
+        dates = list(group)
+        for days in (dates, dates[:2], dates[1:]):
+            name = f"{days[0]} 至 {days[-1]} · {len(days)} 份"
+            choices[name] = {day: group[day] for day in days}
+    return choices
+
+
+def _pct(value):
+    return f"{float(100 * value):.2f}%"
+
+
+def _names(people):
+    return "、".join(f"{name} {code}" for _, code, name in sorted(people))
+
+
+def _counts(theme):
+    return " → ".join(str(len(group)) if group else "未见" for group in theme.members)
+
+
+def _overview(st, report, days):
+    stats = report.summary()
+    n, fixed = stats["total"], stats["fixed"]
+    rows = []
+    for history, total in zip(report.histories, report.totals):
+        received = datetime.fromisoformat(history["response_completed_at"]).strftime("%m/%d %H:%M:%S")
+        rows.append(f'<div><b>{history["request_target_date"]}</b>　{total} 个对象'
+                    f'<small>{history["received_records"]} 条 · {received} 取得</small></div>')
+    st.html('<div class="tc-samples">' + "".join(rows) + '</div>')
+    st.caption("THS 历史样本 · 标记日与取得时间（北京）分列。覆盖未知，样本量可变，不能判断市场强弱。")
+    moves = stats["movements"]
+    metrics = [("至少两份出现", stats["repeated"], n)]
+    if len(days) == 3:
+        metrics.extend([("第三份再现", stats["all_dates"], fixed), ("同一成员贯穿", stats["common"], fixed),
+                        ("相邻成员接力", stats["relay"], fixed)])
+    else:
+        metrics.append(("同一成员延续", stats["common"], fixed))
+    metrics.extend((label, moves[label], fixed) for label in MOVES[:2])
+    st.html('<div class="tc-summary">' + "".join(
+        f'<div>{label}<strong>{v} <small>/ {base}</small></strong></div>'
+        if base else f'<div>{label}<strong>无可比项</strong></div>' for label, v, base in metrics) + '</div>')
+    st.caption(f"全部 {n} 个标签，前两份共有 {fixed} 个。扩大与收缩只看这些共有标签"
+               f"（{days[-2]} → {days[-1]}）。")
+    highlights = []
+    for move in MOVES[:2]:
+        labels = [t.label for t in report.fixed if t.last_movement == move]
+        if labels:
+            names = "、".join(labels[:5]) + (f" 等 {len(labels)} 个" if len(labels) > 5 else "")
+            highlights.append(f'<div><b>{move[-2:]}</b>　{escape(names)}</div>')
+    if highlights:
+        st.html('<div class="tc-highlights">' + "".join(highlights) + '</div>')
+
+
+def _filters(three):
+    options = {
+        "全部标签": lambda t: True,
+        "提及范围扩大": lambda t: t.last_movement == MOVES[0],
+        "提及范围收缩": lambda t: t.last_movement == MOVES[1],
+        "同一成员贯穿" if three else "同一成员延续": lambda t: bool(t.common),
+    }
+    if three:
+        options["相邻成员接力"] = lambda t: t.relay
+    options.update({
+        "成员更替": lambda t: bool(t.changes[-1] and t.changes[-1].turnover),
+        "数量与占比冲突": lambda t: t.last_movement == MOVES[2],
+        "本组首次出现": lambda t: t.first_seen > 0,
+        "重复出现": lambda t: t.frequency > 1,
+    })
+    return options
+
+
+def _order(theme):
+    movement = theme.last_movement
+    return (MOVES.index(movement) if movement in MOVES else len(MOVES), movement, theme.label)
+
+
+def _picker(st, report, scope):
+    options = _filters(len(report.histories) == 3)
+    fixed = st.checkbox(f"仅看前两份共有的 {len(report.fixed)} 个标签", key=f"tc_fixed:{scope}")
+    source = report.fixed if fixed else report.themes
+    scope = f"{scope}:{fixed}"
+    if fixed:
+        options.pop("本组首次出现")
+    kind = st.selectbox("观察范围", list(options), key=f"tc_filter:{scope}")
+    query = st.text_input("搜索题材名称", key=f"tc_search:{scope}").strip().casefold()
+    matches = [t for t in source if options[kind](t) and query in t.label.casefold()]
+    if not matches:
+        st.info("没有匹配的原文标签。")
+        return None
+    if kind == "全部标签":
+        matches.sort(key=_order)
+    token = sha256(repr((scope, kind, query)).encode()).hexdigest()
+    size = 6
+    start = 0
+    if len(matches) > size:
+        pages = (len(matches) + size - 1) // size
+        page = st.number_input(f"{len(matches)} 个标签 · 页码（共 {pages} 页）", 1, pages, key=f"tc_page:{token}")
+        start = (page - 1) * size
+    visible = {t.label: t for t in matches[start:start + size]}
+
+    def option(label):
+        literal = re.sub(r"([\\`*_{}\[\]()<>$!~|])", r"\\\1", label)
+        return f"**{literal}**　{_counts(visible[label])}"
+
+    label = st.radio(f"题材 · 各份关联数（{len(matches)} / {len(source)}）", list(visible),
+                     format_func=option, key=f"tc_pick:{token}:{start}")
+    st.caption("范围变化与更替看末两份；首次出现不含组首。同类按原文字序，不按热度排序。")
+    return visible[label]
+
+
+def explanation(theme, days):
+    parts = [f"{theme.frequency} 份出现，关联对象 {_counts(theme)}。"]
+    if theme.first_seen:
+        parts.append(f"本组首次观察到：{days[theme.first_seen]}。")
+    if theme.common:
+        parts.append(f"{_names(theme.common)} 贯穿本组。")
+    elif theme.relay:
+        parts.append("相邻成员接力，两段延续的对象不同，没有成员贯穿三份。")
+    elif all(theme.members):
+        parts.append("各相邻样本均无相同成员。" if not any(c.kept for c in theme.changes)
+                     else "标签重复出现，但没有成员贯穿本组。")
+    if theme.returning:
+        parts.append(f"{_names(theme.returning)} 在中间一份未见后再次出现。")
+    if not theme.changes[-1]:
+        parts.append("末两份数据不足，未见不能解释为退出。")
+    elif theme.last_movement == "数量占比反向":
+        parts.append("末两份数量与占比方向相反，不判扩大或收缩。")
+    else:
+        parts.append(f"末两份{theme.last_movement}。")
+    return "".join(parts)
+
+
+def _detail(st, theme, report, days):
+    st.html(f'<h2 class="tc-label">{escape(theme.label)}</h2>')
+    st.html(f'<div class="tc-fact">{escape(explanation(theme, days))}</div>')
+    rows = []
+    for day, group, share, total in zip(days, theme.members, theme.shares, report.totals):
+        value = f"{len(group)} / {total}" if group else "未见"
+        ratio = _pct(share) if share is not None else "不计算"
+        rows.append(f"<tr><td>{day}</td><td>{value}</td><td>{ratio}</td></tr>")
+    st.html('<table class="tc-table"><thead><tr><th>标记日</th><th>关联 / 样本</th><th>样本内占比</th></tr>'
+            '</thead><tbody>' + "".join(rows) + '</tbody></table>')
+    for i, change in enumerate(theme.changes):
+        period = f"{days[i]} → {days[i+1]}"
+        if not change:
+            st.markdown(f"**{period} · 数据不足**")
+            st.caption("至少一份未见，数量变化、留存和占比变化不计算。")
+            continue
+        st.markdown(f"**{period} · {change.movement}**")
+        st.caption(f"关联 {change.count_delta:+d} 个　占比 {float(100*change.share_delta):+.2f} 个百分点　"
+                   f"留存 {len(change.kept)}/{len(theme.members[i])}（{_pct(change.retention)}）")
+        groups = [("延续", change.kept), ("相对前份新见", change.new), ("本次未见", change.missing)]
+        if i == 1 and theme.returning:
+            groups = [("延续", change.kept), ("本组首次见", change.new - theme.returning),
+                      ("再次出现", theme.returning), ("本次未见", change.missing)]
+        if change.turnover:
+            st.caption("成员更替" if change.kept else "成员更替 · 两份无相同成员")
+        for title, people in groups:
+            if people:
+                st.html(f'<div class="tc-line"><b>{title}</b>　{escape(_names(people))}</div>')
+    st.caption("成员按来源市场原值、代码、名称精确匹配。未见不代表退出，重复提及不证明持续上涨。")
+    with st.expander("关联对象与完整来源理由"):
+        for history, rows in zip(report.histories, theme.records):
+            st.caption(f"{history['request_target_date']} · {history['batch_id']} · 来源行号从 0 起")
+            if not rows:
+                st.write("本份未见")
+            for row in rows:
+                market, code, name = member(row)
+                st.html(f'<div class="tc-line"><b>{escape(name)} {code}</b> · 市场原值 {market} · 行 {row["source_row"]}'
+                        f'<br>{escape(row["reason_raw"])}</div>')
+
+
+def _price_scope(study, theme, report):
+    attributed = {(row["batch_id"], row["record_id"]) for item in study["securities"]
+                  for row in item["attribution"]}
+    selected = {(h["batch_id"], row["record_id"])
+                for h, rows in zip(report.histories[:2], theme.records[:2]) for row in rows}
+    if study["label"] != theme.label or selected != attributed:
+        raise ValueError("price_attribution_scope_changed")
+    count = len(study["securities"])
+    total = len(frozenset.union(*theme.members))
+    return (f"已有价格研究覆盖固定{count}股，非完整{total}股集合。" if total > count
+            else f"已有价格研究覆盖固定{count}股，仅代表本次研究对象。")
+
+
+def _prices(st, theme, report, scope):
+    raw = os.environ.get(prices.QUANTUM_CONFIG)
+    days = [h["request_target_date"] for h in report.histories]
+    if not raw or theme.label != "量子科技" or days[:2] != list(DECEMBER)[:2]:
+        st.caption("价格研究 · 暂无可比材料")
+        return
+    try:
+        study = prices.load_quantum(raw)
+        note = _price_scope(study, theme, report)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        st.info("独立价格材料未通过核对，暂无可比材料。")
+        return
+    st.write(note)
+    st.caption("价格统计不代表整个题材，归因也不代表公司确认。")
+    if st.toggle("查看独立四股历史价格研究", key=f"tc_prices:{scope}"):
+        prices.render_quantum_study(st, study)
+
+
+_STYLE = """
+<style>
+.tc-samples,.tc-summary {display:grid;gap:8px;grid-template-columns:repeat(3,1fr);font-size:14px}
+.tc-samples small,.tc-summary strong {display:block}
+.tc-samples small,.tc-summary small {font-size:13px;opacity:.8;font-weight:400}
+.tc-summary {grid-template-columns:repeat(auto-fit,minmax(112px,1fr));
+    border-block:1px solid #89979855;padding:14px 0}
+.tc-summary strong {font-size:23px;font-variant-numeric:tabular-nums}
+.tc-fact,.tc-line,.tc-label,.tc-highlights {overflow-wrap:anywhere;white-space:pre-wrap}
+.tc-highlights {line-height:1.75;font-size:15px}
+.tc-highlights b {color:light-dark(#08786b,#5ed6bb)}
+.tc-label {font-size:23px!important;margin:0!important;padding:0!important}
+.tc-fact {border-left:3px solid #169282;background:#16928210;padding:10px 14px;line-height:1.65}
+.tc-table {width:100%;font-variant-numeric:tabular-nums;font-size:15px}
+.tc-table td,.tc-table th {text-align:right;padding:6px 4px;border:0;border-bottom:1px solid #89979844}
+.tc-table :first-child:is(td,th) {text-align:left}
+@media(max-width:640px){
+  .tc-samples {grid-template-columns:1fr;gap:4px;font-size:13px}
+  .tc-samples small {display:inline-block;margin-left:10px;font-size:12px}
+  .tc-summary {grid-template-columns:repeat(3,1fr);font-size:12px}
+  .tc-summary strong {font-size:18px}
+  .tc-table {font-size:13px}
+}
+</style>
+"""
+
+
+def render(st):
+    st.html('<h1 style="font-size:1.7rem;padding:0;margin:0">题材变化观察</h1>')
+    try:
+        batches = _configured_batches()
+        groups = _groups(batches)
+        group = st.selectbox("历史样本组", list(groups), key="tc_group", label_visibility="collapsed")
+        selection = groups[group]
+        report = load_group(selection, batches)
+        current = _configured_batches()
+        if any(current.get(key) != batches[key] for key in selection.values()):
+            raise ValueError("catalog_changed")
+    except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError):
+        st.error("所选样本缺失或核验未通过，已停止整组比较。未替换日期或沿用旧结果。")
+        return
+    days = [h["request_target_date"][5:] for h in report.histories]
+    scope = ":".join(h["index_sha256"] for h in report.histories)
+    st.html(_STYLE)
+    _overview(st, report, days)
+    left, right = st.columns([2, 3], gap="large")
+    with left:
+        theme = _picker(st, report, scope)
+    if theme:
+        with right:
+            _detail(st, theme, report, days)
+            _prices(st, theme, report, scope)
+    with st.expander("统计口径与核验详情"):
+        st.caption("同一份同一标签按来源组合去重，保留完整原文。相对前份新见包括再次出现。"
+                   "数量和占比严格同向才判扩大或收缩。未见不补零。"
+                   "用途依据 UNKNOWN，明文 HTTP，行内日期不证明当时已知。")
+        st.json([{field: h[field] for field in ("batch_id", "index_sha256", "request_target_date",
+                  "row_dates_raw", "source_top_level_time_raw", "response_completed_at")}
+                 for h in report.histories])

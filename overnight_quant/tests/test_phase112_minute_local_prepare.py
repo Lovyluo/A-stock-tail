@@ -37,8 +37,10 @@ def task(tmp_path):
         "io_deadline_monotonic": target + 1.5, "hard_deadline_monotonic": target + 2}
 
 
-def run(tmp_path, mode="complete", **kwargs):
+def run(tmp_path, mode="complete", *, diagnostic_result=None, **kwargs):
     result = process.run_prepared_wave(task(tmp_path), worker_command=[sys.executable, str(FIXTURE), mode, str(tmp_path)], **kwargs)
+    if diagnostic_result is not None:
+        diagnostic_result.update(result)
     (tmp_path / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     assert result["cleanup_complete"], result
     assert result["tree_empty_observed"] and result["stdout_eof"] and result["stderr_eof"], result
@@ -77,10 +79,105 @@ def test_GO_invalid_never_connects(tmp_path, controls, reason):
 @pytest.mark.parametrize("mode,reason", [("wrong_ready", "ready_local_only_identity"),
     ("swallowed_network", "boundary_attempt_recorded"), ("ready_timeout", "READY_timeout")])
 def test_prepare_rejects_without_connect(tmp_path, mode, reason):
-    result = run(tmp_path, mode)
-    assert not result["ok"] and reason in result["error"]
-    assert not (tmp_path / "connected").exists()
-    assert result["go_sent_monotonic"] is None
+    diagnostic = {} if mode == "ready_timeout" else None
+    try:
+        result = run(tmp_path, mode, diagnostic_result=diagnostic)
+        assert not result["ok"] and reason in result["error"]
+        assert not (tmp_path / "connected").exists()
+        assert result["go_sent_monotonic"] is None
+    except Exception:
+        if diagnostic is not None:
+            try:
+                from overnight_quant.tests.fixtures.phase112_diagnostics import save_failure
+                save_failure(tmp_path, diagnostic)
+            except Exception:
+                pass  # Never replace the original failure with a diagnostic error.
+        raise
+
+
+def test_ready_diagnostics_first_popen_is_still_denied(tmp_path, monkeypatch):
+    from overnight_quant.data.minute_local_prepare_worker import NetworkBoundary
+    from overnight_quant.tests.fixtures.phase112_diagnostics import ReadyTrace, save_failure
+
+    guard = NetworkBoundary()
+    trace = ReadyTrace(tmp_path)
+    trace.mark("configure.import.mootdx.config")
+    for _ in range(2):
+        # Audit event only: never ask the OS to create a helper.
+        with pytest.raises(RuntimeError, match=r"^prepared_network_or_helper_boundary_violation:subprocess\.Popen$"):
+            trace.audit(NetworkBoundary.audit, guard, "subprocess.Popen", ("private-command",))
+    assert len(guard.attempts) == 2 and all(item["before_go"] for item in guard.attempts)
+    raw = trace.path.read_text(encoding="utf-8")
+    assert "private-command" not in raw and "/" not in raw and "\\" not in raw
+    start, attempt = map(json.loads, raw.splitlines())
+    assert attempt["stage"] == start["stage"] and attempt["monotonic"] >= start["monotonic"]
+    frame = attempt["first_popen"][0]
+    assert set(frame) == {"module", "function", "file", "line"}
+    assert frame["file"] == Path(__file__).name and frame["function"] == sys._getframe().f_code.co_name
+    assert frame["line"] > 0
+    output = tmp_path / "artifacts"
+    monkeypatch.setenv("PHASE112_DIAGNOSTICS", str(output))
+    save_failure(tmp_path, {"error": "prepared_network_or_helper_boundary_violation:subprocess.Popen"})
+    report = json.loads((output / "ready-timeout.json").read_text(encoding="utf-8"))
+    assert report["worker"] == [start, attempt]
+    assert report["errors"] == ["prepared_network_or_helper_boundary_violation:subprocess.Popen"]
+
+    broken = ReadyTrace(tmp_path / "absent")
+    with pytest.raises(RuntimeError, match="boundary_violation:subprocess"):
+        broken.audit(NetworkBoundary.audit, guard, "subprocess.Popen", ())
+    assert len(guard.attempts) == 3
+
+
+def test_ready_diagnostics_only_export_target_failure(tmp_path, monkeypatch):
+    from overnight_quant.tests.fixtures.phase112_diagnostics import ReadyTrace
+
+    output = tmp_path / "artifacts"
+    monkeypatch.setenv("PHASE112_DIAGNOSTICS", str(output))
+    stage = {"kind": "client_stage", "stage": "local_dependency_imports",
+             "state": "failed", "monotonic": 2.5, "exception_chain": ["private-value"]}
+    result = {"ok": False, "error": "prepared_READY_timeout", "cleanup_complete": True,
+              "tree_empty_observed": True, "stdout_eof": True, "stderr_eof": True,
+              "task": {"preparation_work_deadline": 3.5, "config": "private-value"},
+              "stdout": json.dumps(stage) + "\n" + "private-value" * 2000,
+              "stderr": "private-value", "go_sent_monotonic": None}
+    monkeypatch.setattr(process, "run_prepared_wave", lambda *a, **kw: result)
+    test_prepare_rejects_without_connect(tmp_path, "ready_timeout", "READY_timeout")
+    with pytest.raises(AssertionError):
+        test_prepare_rejects_without_connect(tmp_path, "wrong_ready", "ready_local_only_identity")
+    assert not output.exists()
+
+    trace = ReadyTrace(tmp_path)
+    trace.mark("prepare_local.enter")
+    with trace.path.open("a") as stream:
+        stream.write('{"incomplete":')
+    result.update(cleanup_complete=False, error="private-value prepared_child_rejected")
+    with pytest.raises(AssertionError):
+        test_prepare_rejects_without_connect(tmp_path, "ready_timeout", "READY_timeout")
+    artifact = output / "ready-timeout.json"
+    assert list(output.iterdir()) == [artifact]
+    raw = artifact.read_text(encoding="utf-8")
+    assert "private-value" not in raw and len(raw) < 8192
+    report = json.loads(raw)
+    assert report["result"]["cleanup_complete"] is False and report["result"]["go_sent_monotonic"] is None
+    assert report["deadlines"]["preparation_work_deadline"] == 3.5
+    assert report["stdout"]["truncated"] and report["stdout"]["stages"][0]["state"] == "failed"
+    assert report["errors"] == ["prepared_child_rejected"] and report["versions"]["python"]
+    assert report["worker"][0]["stage"] == "prepare_local.enter"
+
+
+def test_ready_diagnostics_export_failure_preserves_original(tmp_path, monkeypatch):
+    blocked = tmp_path / "not-a-directory"
+    blocked.touch()
+    monkeypatch.setenv("PHASE112_DIAGNOSTICS", str(blocked))
+    original = RuntimeError("original failure")
+
+    def fail(*args, **kwargs):
+        raise original
+
+    monkeypatch.setattr(process, "run_prepared_wave", fail)
+    with pytest.raises(RuntimeError) as failure:
+        test_prepare_rejects_without_connect(tmp_path, "ready_timeout", "READY_timeout")
+    assert failure.value is original
 
 
 def test_late_GO_keeps_original_absolute_deadline(tmp_path):

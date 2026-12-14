@@ -152,17 +152,25 @@ def _group_summary(st, securities):
         st.caption("本组不同指标指向的对象不完全相同，不合成排名。")
 
 
+def load_quantum(raw):
+    if len(raw) > 8192:
+        raise ValueError("frozen_research_config_too_large")
+    return research.load_quantum_study(**_config(raw, quantum=True))
+
+
 def _render_quantum(st, raw):
-    st.subheader(QUANTUM_TITLE)
     try:
-        if len(raw) > 8192:
-            raise ValueError("frozen_research_config_too_large")
-        study = research.load_quantum_study(**_config(raw, quantum=True))
+        study = load_quantum(raw)
     except (KeyError, OSError, TypeError, ValueError, ArithmeticError) as exc:
         st.info("四股封存资料未通过核验，不显示本组摘要、比较或曲线。")
         with st.expander("四股证据与维护详情"):
             st.text(str(exc))
         return
+    render_quantum_study(st, study)
+
+
+def render_quantum_study(st, study):
+    st.subheader(QUANTUM_TITLE)
     stocks = study["securities"]
     dates = study["dates"]
     received = sorted(stock["received_at"] for stock in stocks)
