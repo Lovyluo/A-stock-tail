@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,7 @@ from overnight_quant.data.t25_bounded_executor import (
     integration_plan, schedule_budget, validate_plan,
 )
 from overnight_quant.data.t25_offline_rehearsal import run_local_chain
+from overnight_quant.tests.fixtures.phase99_diagnostics import Phase99Diagnostics
 
 
 COMMAND = [sys.executable, "-m", "overnight_quant.data.t25_local_response_worker"]
@@ -41,19 +43,151 @@ def _safe(result):
 
 def test_real_process_peak_host_spacing_queue_and_deterministic_sort(tmp_path):
     jobs = [_job(str(i)) for i in range(4)]
-    result = _run(tmp_path, list(reversed(jobs)), {j.request_id: {"sleep_seconds": .8} for j in jobs})
-    assert result["execution_ok"]
-    assert result["max_in_flight"] == 2
-    rows = result["results"]
-    starts = [datetime.fromisoformat(r["request_started_at"]) for r in rows]
-    assert all((b - a).total_seconds() >= .5 for a, b in zip(starts, starts[1:]))
-    assert all(b["request_started_offset_ms"] - a["request_started_offset_ms"] >= 500 for a, b in zip(rows, rows[1:]))
-    assert rows[2]["queue_elapsed_ms"] >= 1000
-    assert all(r["worker_reaped"] for r in rows)
-    assert result["residual_worker_count"] == 0
-    assert result["retry_count"] == result["fallback_count"] == 0
-    assert not (tmp_path / "executor.lock").exists()
-    _safe(result)
+    inputs = list(reversed(jobs))
+    with Phase99Diagnostics(inputs, tmp_path / "executor.lock") as diagnostics:
+        result = _run(tmp_path, inputs, {j.request_id: {"sleep_seconds": .8} for j in jobs})
+        diagnostics.finish(result)
+        diagnostics.stage = "execution_ok"
+        assert result["execution_ok"]
+        diagnostics.stage = "max_in_flight"
+        assert result["max_in_flight"] == 2
+        diagnostics.stage = "parse_starts"
+        rows = result["results"]
+        starts = [datetime.fromisoformat(r["request_started_at"]) for r in rows]
+        diagnostics.stage = "wall_spacing"
+        assert all((b - a).total_seconds() >= .5 for a, b in zip(starts, starts[1:]))
+        diagnostics.stage = "offset_spacing"
+        assert all(b["request_started_offset_ms"] - a["request_started_offset_ms"] >= 500 for a, b in zip(rows, rows[1:]))
+        diagnostics.stage = "queue_elapsed_ms"
+        assert rows[2]["queue_elapsed_ms"] >= 1000
+        diagnostics.stage = "worker_reaped"
+        assert all(r["worker_reaped"] for r in rows)
+        diagnostics.stage = "residual_worker_count"
+        assert result["residual_worker_count"] == 0
+        diagnostics.stage = "retry_fallback"
+        assert result["retry_count"] == result["fallback_count"] == 0
+        diagnostics.stage = "lock_cleanup"
+        assert not (tmp_path / "executor.lock").exists()
+        diagnostics.stage = "safety"
+        _safe(result)
+
+
+def test_phase99_failure_captures_four_requests_and_both_clock_gaps(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHASE99_DIAGNOSTICS", str(tmp_path))
+    jobs = [_job(key) for key in "3210"]
+    rows = []
+    with pytest.raises(AssertionError, match="original"):
+        with Phase99Diagnostics(jobs, tmp_path / "lock") as diag:
+            diag._record("validated", 10, {"pending": list(reversed(jobs))})
+            for i, job in enumerate(reversed(jobs)):
+                now = 10 + i * .51
+                wall = (datetime(2026, 10, 9, tzinfo=CN_TZ) + timedelta(milliseconds=i * 499)).isoformat()
+                row = {"request_id": job.request_id, "host": job.host, "request_started_at": wall,
+                       "request_started_offset_ms": 510 * i, "queue_elapsed_ms": 510 * i,
+                       "worker_pid": 100 + i, "worker_reaped": True, "worker_exit_code": 0,
+                       "response": {"response": {"request_started_at": wall, "request_completed_at": wall}}}
+                rows.append(row)
+                values = {"job": job, "row": row, "batch_start": 10, "now": now, "started": now + .003,
+                          "last_host": {job.host: now - .507} if i else {}}
+                diag._record("admission", now + .001, values)
+                diag._record("wall_before", now + .002, values)
+                diag._record("wall_after", now + .0025, values)
+                diag._record("write_before", now + .004, values)
+                values["last_host"][job.host] = values["started"]
+                diag._record("write_after", now + .005, values)
+                diag.popen.append(job.request_id)
+                diag.events[job.request_id].update(popen_before=now + .006, popen_after=now + .01)
+                diag._record("post_spawn_seen", now + .011, values)
+                diag._record("completed_seen", now + .9, {**values, "process": SimpleNamespace(returncode=0)})
+            diag.finish({"results": [rows[0], rows[2], rows[1], rows[3]], "execution_ok": True,
+                         "max_in_flight": 2, "residual_worker_count": 0})
+            diag.stage = "wall_spacing"
+            raise AssertionError("original")
+    path, = tmp_path.glob("*.json")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["failure_stage"] == "wall_spacing"
+    assert report["batch_start"] == 10
+    assert "observed" in report["provenance"]
+    assert report["orders"] == {"input": list("3210"), "validated": list("0123"), "admission": list("0123"),
+                                "dispatch": list("0123"), "popen": list("0123"), "result": list("0213")}
+    assert report["result"]["residual_worker_count"] == 0
+    assert report["lock_exists_after_failure"] is False
+    assert len(report["requests"]) == 4
+    for key, record in report["requests"].items():
+        assert record["result"]["worker_pid"] == 100 + int(key)
+        assert record["result"]["worker_exit_code"] == 0
+        assert record["result"]["worker_reaped"] is True
+        assert record["result"]["worker_wall_begin"] == record["executor"]["request_started_at"]
+        assert record["executor"]["started"] == record["executor"]["last_host_after"]
+        observed = record["observed"]
+        assert observed["child_returncode"] == 0
+        assert observed["wall_before"] < observed["wall_after"] < observed["write_before"]
+        assert observed["write_before"] < observed["write_after"] < observed["popen_before"]
+        assert observed["popen_after"] < observed["post_spawn_seen"] < observed["completed_seen"]
+        if key != "0":
+            assert record["executor"]["gate_minus_last_host_ms"] == pytest.approx(507)
+    assert len(report["dispatch_gaps"]) == len(report["result_gaps"]) == 3
+    assert report["result_gaps"][1]["wall_gap_ms"] == pytest.approx(-499)
+    for gap in report["dispatch_gaps"]:
+        assert gap["wall_gap_ms"] == pytest.approx(499)
+        assert gap["offset_gap_ms"] == 510
+        assert gap["gate_minus_previous_started_ms"] == pytest.approx(507)
+        for name in ("eligible_sample", "started", "last_host_after", "popen_before", "popen_after"):
+            assert gap[name + "_gap_ms"] == pytest.approx(510)
+
+
+def test_phase99_redacts_failure_and_leaves_existing_tracer_alone(tmp_path, monkeypatch):
+    from overnight_quant.tests.fixtures import phase99_diagnostics
+
+    monkeypatch.setenv("PHASE99_DIAGNOSTICS", str(tmp_path))
+    secret = "https://user:private-token@example.invalid/private-path"
+    monkeypatch.setenv("PHASE99_PRIVATE", secret)
+    changes = []
+    monkeypatch.setattr(phase99_diagnostics, "sys", SimpleNamespace(gettrace=object, settrace=changes.append))
+    for _ in range(2):
+        with pytest.raises(ValueError, match="private-token"):
+            with Phase99Diagnostics([_job(secret)], tmp_path / "lock") as diag:
+                diag.stage = secret
+                diag.events["0"].update(eligible_sample=secret, popen_after=secret)
+                diag.finish({"command": [secret], "status": secret, "results": [
+                    {"request_id": secret}, {"request_id": "0", "url": secret, "worker_pid": secret,
+                     "worker_reaped": secret, "request_started_at": secret, "error_code": secret,
+                     "response": {"response": {"request_completed_at": secret, "headers": secret}}}]})
+                raise ValueError(secret)
+    assert changes == []
+    paths = list(tmp_path.glob("*.json"))
+    assert len(paths) == 2
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        assert all(token not in text for token in ("private-token", "https:", "command", "headers", "PHASE99_PRIVATE"))
+        report = json.loads(text)
+        assert report["trace_status"] == "existing_tracer"
+        assert report["orders"]["dispatch"] == []
+        assert report["requests"]["0"]["result"]["worker_pid"] is None
+
+
+def test_phase99_write_failure_preserves_original_exception(tmp_path, monkeypatch):
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("untouched", encoding="utf-8")
+    monkeypatch.setenv("PHASE99_DIAGNOSTICS", str(blocked))
+    original = RuntimeError("executor failed")
+    tracer = sys.gettrace()
+    with pytest.raises(RuntimeError) as caught:
+        with Phase99Diagnostics([], tmp_path / "lock"):
+            raise original
+    assert caught.value is original
+    assert sys.gettrace() is tracer
+    assert blocked.read_text(encoding="utf-8") == "untouched"
+
+
+def test_phase99_success_creates_no_artifact(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHASE99_DIAGNOSTICS", str(tmp_path / "diagnostics"))
+    tracer = sys.gettrace()
+    with Phase99Diagnostics([], tmp_path / "lock") as diag:
+        diag.finish({"execution_ok": True, "results": []})
+    assert diag.trace_status == ("enabled" if tracer is None else "existing_tracer")
+    assert sys.gettrace() is tracer
+    assert not list(tmp_path.iterdir())
 
 
 def test_real_pagination_dependency_and_publication_wait(tmp_path):

@@ -23,6 +23,30 @@ if ($inputValue.test_only -isnot [bool] -or -not $inputValue.test_only) { throw 
 $scenario = $inputValue.test_response
 $state = @{}
 foreach ($p in $scenario.PSObject.Properties) { $state[$p.Name] = $p.Value }
+$observeGate = $state.ContainsKey("observe_gate") -and $state.observe_gate -eq $true
+$observed = @{}
+$call = $null
+function Add-FixtureClocks($Result) {
+    if (-not $observeGate -or $null -eq $call) { return }
+    try {
+        $Result.clocks = @{
+            wall_start=$call.StartedAt.ToString("o"); mono_start=$call.StartedSeconds
+            coordination_wait_ms=$call.WaitElapsedMs; deadline=$deadline
+        }
+        if ($observed.ContainsKey("mono")) {
+            $wall = ($observed.wall - $call.StartedAt).TotalMilliseconds
+            $mono = ($observed.mono - $call.StartedSeconds) * 1000
+            $gap = [math]::Abs($wall - $mono)
+            $Result.clocks += @{
+                wall_end=$observed.wall.ToString("o"); mono_end=$observed.mono
+                wall_ms=$wall; mono_ms=$mono; gap_ms=$gap
+                deadline_reached=($observed.mono -ge $deadline)
+                backwards=($observed.wall -lt $call.StartedAt)
+                over_2000=($wall -gt 2000); gap_over_25=($gap -gt 25)
+            }
+        }
+    } catch { } # Evidence is never part of the worker verdict.
+}
 $fixturePhases = [System.Collections.Generic.List[object]]::new()
 function Set-FixturePhase([string] $Phase) {
     if ($state.ContainsKey("diagnostic_path")) {
@@ -99,6 +123,19 @@ try {
     if ($state.ContainsKey("clock_delta_ms")) {
         $wallClock = { [System.DateTimeOffset]::Now.ToOffset([System.TimeSpan]::FromHours(8)).AddMilliseconds([double]$state.clock_delta_ms) }
     }
+    if ($observeGate) {
+        # Get-HttpReadCompletion samples completedSeconds immediately before
+        # invoking this callback. Capture that caller-local value, never resample.
+        $wallClock = {
+            $at = [System.DateTimeOffset]::Now.ToOffset([System.TimeSpan]::FromHours(8))
+            if ($state.ContainsKey("clock_delta_ms")) { $at = $at.AddMilliseconds([double]$state.clock_delta_ms) }
+            try {
+                $observed.wall = $at
+                $observed.mono = $completedSeconds
+            } catch { }
+            return $at
+        }
+    }
     $timing = Get-HttpReadCompletion $call.StartedAt $call.StartedSeconds $deadline $wallClock
     $raw = $rawStream.ToArray()
     Set-FixturePhase "response_read_complete"
@@ -120,6 +157,7 @@ try {
             http_start_coordination_version=$call.CoordinationVersion;
             request_started_at_semantics="client_SendAsync_call_boundary_not_packet_transmission";
             request_completed_at_semantics="response_body_fully_read"}}
+    Add-FixtureClocks $result
     $result | ConvertTo-Json -Depth 8 -Compress
     exit 0
 } catch {
@@ -136,10 +174,12 @@ try {
     $code = $rawError
     # This fixture's token is owned solely by its deadline timer, never a caller.
     if ($cancelled -and $timerCancelled -and -not $called) { $code = "http_start_budget_exhausted" }
-    @{ok=$false; test_only=$true; transport_version="eastmoney_dotnet_httpclient_v1";
+    $failure = @{ok=$false; test_only=$true; transport_version="eastmoney_dotnet_httpclient_v1";
       error_code=$code; raw_error_message=$rawError; deadline_timer_cancelled=$timerCancelled;
       raw_error_type=$(if ($null -ne $inner) { $inner.GetType().FullName } else { $_.Exception.GetType().FullName });
-      http_call_made=$called} | ConvertTo-Json -Compress
+      http_call_made=$called}
+    Add-FixtureClocks $failure
+    $failure | ConvertTo-Json -Compress
     exit 2
 } finally {
     if ($null -ne $client) { $client.Dispose() }
