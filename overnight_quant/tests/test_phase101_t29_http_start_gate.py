@@ -16,6 +16,7 @@ import pytest
 from overnight_quant.data.market_calendar import CN_TZ
 from overnight_quant.data.market_source_providers import MarketDotNetHttpClientTransport, _run_dotnet_http_worker
 from overnight_quant.data.t25_bounded_executor import AuditRequest, BoundedAuditExecutor
+from overnight_quant.tests.fixtures.phase101_diagnostics import capture_competition
 from overnight_quant.tests.test_phase103_t31_complete_industry_audit import prepared_handler
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,7 +84,7 @@ def _preserve_client_failure(details, directory):
 
 
 @contextmanager
-def _client_process_scope(processes):
+def _client_process_scope(processes, group=None):
     try:
         yield
     finally:
@@ -115,6 +116,9 @@ def _client_process_scope(processes):
                        "elapsed_ms": (time.perf_counter() - started) * 1000,
                        "terminated_at_teardown": was_alive, "returncode": process.returncode,
                        "phases": phases, "stdout": stdout, "stderr": stderr}
+            if group is not None:
+                group[key] = details
+                continue
             (directory / f"{key}.process.json").write_text(json.dumps(details, indent=2), encoding="utf-8")
             if was_alive or process.returncode != 0:
                 # Only failures print fixture metadata, never market responses.
@@ -178,14 +182,58 @@ def test_slow_first_cold_start_fast_second_real_http_calls_stay_500ms_apart(tmp_
                         (stages["coordination_wait"] - stages["fixture_cold_delay"]) * 1000)
 
 
-def test_three_competing_clients_do_not_burst(tmp_path):
-    processes = [_spawn(tmp_path, str(i), ready_marker=str(tmp_path / f"{i}.ready"),
-                        release_marker=str(tmp_path / "release")) for i in range(3)]
-    _barrier(tmp_path, 3)
-    results = [_finish(p) for p, _ in processes]
-    assert all(r["ok"] for r in results), results
-    starts = sorted(float(marker.read_text()) for _, marker in processes)
-    assert all(b - a >= .5 for a, b in zip(starts, starts[1:]))
+def _compete(tmp_path, spawn, scenarios=None):
+    tracked = []
+    with capture_competition(tracked) as group, _client_process_scope(tracked, group):
+        processes = [spawn(tmp_path, str(i), _processes=tracked, observe_gate=True,
+                           ready_marker=str(tmp_path / f"{i}.ready"), release_marker=str(tmp_path / "release"),
+                           **(scenarios or {}).get(i, {})) for i in range(3)]
+        _barrier(tmp_path, 3)
+        results = [_finish(p) for p, _ in processes]
+        assert all(r["ok"] for r in results), results
+        starts = sorted(float(marker.read_text()) for _, marker in processes)
+        assert all(b - a >= .5 for a, b in zip(starts, starts[1:]))
+
+
+def test_three_competing_clients_do_not_burst(tmp_path, isolated_client_processes):
+    _compete(tmp_path, isolated_client_processes)
+
+
+def test_competing_failure_keeps_all_clients_after_cleanup(tmp_path, isolated_client_processes, monkeypatch):
+    target = tmp_path / "evidence"
+    monkeypatch.setenv("PHASE101_GROUP_DIAGNOSTICS", str(target))
+    with pytest.raises(AssertionError):
+        _compete(tmp_path, isolated_client_processes, {1: {"clock_delta_ms": -300000}})
+    artifact, = target.glob("phase101-group-*.json")
+    text = artifact.read_text(encoding="utf-8")
+    assert str(tmp_path.name) not in text and "content_base64" not in text and "https:" not in text
+    clients = json.loads(text)["clients"]
+    assert [c["client"] for c in clients] == ["0", "1", "2"]
+    assert len({c["pid"] for c in clients}) == 3
+    for c in clients:
+        clocks = c["clocks"]
+        assert c["reaped"] and not c["terminated_at_teardown"]
+        assert c["returncode"] == (2 if c["client"] == "1" else 0)
+        assert c["wall_rejected"] == (c["client"] == "1")
+        assert c["phases"]["coordination_wait"] <= clocks["mono_start"] <= c["handler_marker"]
+        assert c["handler_marker"] <= c["phases"]["response_read"] <= clocks["mono_end"]
+        assert c["phases"]["disposed"] >= clocks["mono_end"]
+        assert clocks["mono_ms"] == pytest.approx((clocks["mono_end"] - clocks["mono_start"]) * 1000)
+        assert clocks["gap_ms"] == pytest.approx(abs(clocks["wall_ms"] - clocks["mono_ms"]))
+        assert clocks["wall_start"] and clocks["wall_end"] and not clocks["deadline_reached"]
+    assert clients[1]["clocks"]["backwards"] and clients[1]["clocks"]["gap_over_25"]
+
+
+def test_competition_evidence_is_failure_only_and_best_effort(tmp_path, monkeypatch):
+    target = tmp_path / "blocked"
+    monkeypatch.setenv("PHASE101_GROUP_DIAGNOSTICS", str(target))
+    with capture_competition([]):
+        pass
+    assert not target.exists()
+    target.touch()
+    with pytest.raises(AssertionError, match="original"):
+        with capture_competition([]):
+            raise AssertionError("original")
 
 
 @pytest.mark.parametrize("corrupt_checkpoint", [False, True])
@@ -304,10 +352,14 @@ def test_body_fully_read_before_completion_timestamp(tmp_path):
 
 @pytest.mark.parametrize("delta", [-300000, -1000, 1000, 300000])
 def test_wall_clock_jump_never_upgrades_to_success(tmp_path, delta):
-    p, marker = _spawn(tmp_path, "jump", clock_delta_ms=delta)
+    p, marker = _spawn(tmp_path, "jump", clock_delta_ms=delta, observe_gate=True)
     result = _finish(p)
     assert marker.exists() and not result["ok"]
     assert "http_wall_clock_order_invalid" in result["error_code"]
+    clocks = result["clocks"]
+    assert clocks["gap_over_25"] and not clocks["deadline_reached"]
+    assert clocks["backwards"] == (clocks["wall_ms"] < 0)
+    assert clocks["over_2000"] == (clocks["wall_ms"] > 2000)
 
 
 def test_body_delay_over_budget_fails_without_retry(tmp_path):

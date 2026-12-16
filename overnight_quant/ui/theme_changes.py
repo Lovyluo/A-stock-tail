@@ -161,9 +161,11 @@ def explanation(theme, days):
     return "".join(parts)
 
 
-def _detail(st, theme, report, days):
+def _detail(st, theme, report, days, *, without_prices=False):
     st.html(f'<h2 class="tc-label">{escape(theme.label)}</h2>')
     st.html(f'<div class="tc-fact">{escape(explanation(theme, days))}</div>')
+    if without_prices and len(days) == 3:
+        relative.structure(st, theme, [h["request_target_date"] for h in report.histories])
     rows = []
     for day, group, share, total in zip(days, theme.members, theme.shares, report.totals):
         value = f"{len(group)} / {total}" if group else "未见"
@@ -218,7 +220,7 @@ def _prices(st, theme, report, scope, days):
     raw = os.environ.get(prices.QUANTUM_CONFIG)
     dates = [h["request_target_date"] for h in report.histories]
     if not raw or theme.label != "量子科技" or dates[:2] != list(DECEMBER)[:2]:
-        _detail(st, theme, report, days)
+        _detail(st, theme, report, days, without_prices=True)
         st.caption("价格研究 · 暂无可比材料")
         return
     try:
@@ -226,8 +228,8 @@ def _prices(st, theme, report, scope, days):
         note = _price_scope(study, theme, report)
         observations = compare(theme, study, dates) if dates == list(DECEMBER) else None
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError):
+        st.info("独立价格材料未通过核对，已停止整组价格比较。以下仅展示来源归因。")
         _detail(st, theme, report, days)
-        st.info("独立价格材料未通过核对，暂无可比材料。")
         return
     if observations:
         relative.summary(st, theme, dates, observations, note)
