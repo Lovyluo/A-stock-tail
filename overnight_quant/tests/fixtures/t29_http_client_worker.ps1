@@ -26,9 +26,18 @@ foreach ($p in $scenario.PSObject.Properties) { $state[$p.Name] = $p.Value }
 $observeGate = $state.ContainsKey("observe_gate") -and $state.observe_gate -eq $true
 $observed = @{}
 $call = $null
+$lastCompleted = "fixture_initialized"
 function Add-FixtureClocks($Result) {
-    if (-not $observeGate -or $null -eq $call) { return }
+    if (-not $observeGate) { return }
     try {
+        $Result.wall_sampled = $observed.ContainsKey("wall")
+        $Result.wall_injected = $Result.wall_sampled -and $state.ContainsKey("clock_delta_ms")
+        $Result.last_completed = $lastCompleted
+        if ($Result.ok) {
+            $Result.http_call_made = [System.IO.File]::Exists($state.call_marker)
+            $Result.deadline_timer_cancelled = $cancellation.IsCancellationRequested
+        }
+        if ($null -eq $call) { return }
         $Result.clocks = @{
             wall_start=$call.StartedAt.ToString("o"); mono_start=$call.StartedSeconds
             coordination_wait_ms=$call.WaitElapsedMs; deadline=$deadline
@@ -109,6 +118,7 @@ try {
     }
     Set-FixturePhase "coordination_wait"
     $call = Invoke-RateLimitedHttpSend $client $request $cancellation.Token $deadline $inputValue.http_start_state_directory
+    $lastCompleted = "send_returned"
     Set-FixturePhase "response_read"
     $response = $call.Task.GetAwaiter().GetResult()
     $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
@@ -119,6 +129,7 @@ try {
         if ($n -eq 0) { break }
         $rawStream.Write($buffer, 0, $n)
     }
+    $lastCompleted = "body_read"
     $wallClock = { [System.DateTimeOffset]::Now.ToOffset([System.TimeSpan]::FromHours(8)) }
     if ($state.ContainsKey("clock_delta_ms")) {
         $wallClock = { [System.DateTimeOffset]::Now.ToOffset([System.TimeSpan]::FromHours(8)).AddMilliseconds([double]$state.clock_delta_ms) }
@@ -137,6 +148,7 @@ try {
         }
     }
     $timing = Get-HttpReadCompletion $call.StartedAt $call.StartedSeconds $deadline $wallClock
+    $lastCompleted = "clock_checked"
     $raw = $rawStream.ToArray()
     Set-FixturePhase "response_read_complete"
     $sha = [System.Security.Cryptography.SHA256]::Create()

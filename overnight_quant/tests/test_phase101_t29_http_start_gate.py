@@ -10,13 +10,14 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from overnight_quant.data.market_calendar import CN_TZ
 from overnight_quant.data.market_source_providers import MarketDotNetHttpClientTransport, _run_dotnet_http_worker
 from overnight_quant.data.t25_bounded_executor import AuditRequest, BoundedAuditExecutor
-from overnight_quant.tests.fixtures.phase101_diagnostics import capture_competition
+from overnight_quant.tests.fixtures.phase101_diagnostics import capture_competition, write_group
 from overnight_quant.tests.test_phase103_t31_complete_industry_audit import prepared_handler
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +100,8 @@ def _client_process_scope(processes, group=None):
             try:
                 stdout, stderr = process.communicate(timeout=max(.001, deadline - time.perf_counter()))
             except subprocess.TimeoutExpired:
+                if group is not None:
+                    group[key] = {"terminated_at_teardown": was_alive, "cleanup_complete": False}
                 for pipe in (process.stdin, process.stdout, process.stderr):
                     if pipe is not None:
                         pipe.close()
@@ -117,7 +120,7 @@ def _client_process_scope(processes, group=None):
                        "terminated_at_teardown": was_alive, "returncode": process.returncode,
                        "phases": phases, "stdout": stdout, "stderr": stderr}
             if group is not None:
-                group[key] = details
+                group[key] = {**details, "cleanup_complete": process.returncode is not None}
                 continue
             (directory / f"{key}.process.json").write_text(json.dumps(details, indent=2), encoding="utf-8")
             if was_alive or process.returncode != 0:
@@ -190,7 +193,7 @@ def _compete(tmp_path, spawn, scenarios=None):
                            **(scenarios or {}).get(i, {})) for i in range(3)]
         _barrier(tmp_path, 3)
         results = [_finish(p) for p, _ in processes]
-        assert all(r["ok"] for r in results), results
+        assert all(r["ok"] for r in results)
         starts = sorted(float(marker.read_text()) for _, marker in processes)
         assert all(b - a >= .5 for a, b in zip(starts, starts[1:]))
 
@@ -199,20 +202,51 @@ def test_three_competing_clients_do_not_burst(tmp_path, isolated_client_processe
     _compete(tmp_path, isolated_client_processes)
 
 
-def test_competing_failure_keeps_all_clients_after_cleanup(tmp_path, isolated_client_processes, monkeypatch):
-    target = tmp_path / "evidence"
-    monkeypatch.setenv("PHASE101_GROUP_DIAGNOSTICS", str(target))
-    with pytest.raises(AssertionError):
-        _compete(tmp_path, isolated_client_processes, {1: {"clock_delta_ms": -300000}})
-    artifact, = target.glob("phase101-group-*.json")
-    text = artifact.read_text(encoding="utf-8")
-    assert str(tmp_path.name) not in text and "content_base64" not in text and "https:" not in text
-    clients = json.loads(text)["clients"]
+def test_competing_failure_keeps_all_clients_after_cleanup(tmp_path, isolated_client_processes):
+    _diagnostic_selftest(tmp_path, isolated_client_processes)
+
+
+def _diagnostic_selftest(tmp_path, spawn):
+    # Competition is exercised above. Here, keep all three real clients and
+    # the shared gate, but don't race the injection against two lock waiters.
+    tracked = []
+    with capture_competition(tracked) as group:
+        group["selftest_stage"] = "setup"
+        target = tmp_path / "evidence"
+        with _client_process_scope(tracked, group):
+            for i in range(3):
+                group["selftest_stage"] = "client_start"
+                scenario = {"clock_delta_ms": -300000} if i == 1 else {}
+                process, _ = spawn(tmp_path, str(i), _processes=tracked, observe_gate=True, **scenario)
+                group["selftest_stage"] = "client_result"
+                stdout, _ = process.communicate(timeout=20)
+                if not stdout:
+                    raise AssertionError("client_result_missing")
+            group["selftest_stage"] = "cleanup"
+
+        group["selftest_stage"] = "local_export"
+        artifact = write_group(target, tracked, group)
+        text = artifact.read_text(encoding="utf-8")
+        clients = json.loads(text)["clients"]
+        group["selftest_stage"] = "expected_wall_rejection"
+        injected = clients[1]
+        assert injected["error_code"] == "http_wall_clock_order_invalid"
+        assert injected["ok"] is False and injected["http_call_made"] is True
+        assert injected["wall_sampled"] and injected["wall_injected"]
+        assert injected["last_completed"] == "body_read"
+        group["selftest_stage"] = "diagnostic_assertions"
+        assert all(token not in text for token in (tmp_path.name, "content_base64", "https:"))
+        _check_group(clients)
+
+
+def _check_group(clients):
     assert [c["client"] for c in clients] == ["0", "1", "2"]
     assert len({c["pid"] for c in clients}) == 3
     for c in clients:
         clocks = c["clocks"]
-        assert c["reaped"] and not c["terminated_at_teardown"]
+        assert c["reaped"] and c["terminated_at_teardown"] is False
+        assert c["cleanup_complete"] and c["dual_clock_complete"]
+        assert c["ok"] == (c["client"] != "1")
         assert c["returncode"] == (2 if c["client"] == "1" else 0)
         assert c["wall_rejected"] == (c["client"] == "1")
         assert c["phases"]["coordination_wait"] <= clocks["mono_start"] <= c["handler_marker"]
@@ -220,8 +254,78 @@ def test_competing_failure_keeps_all_clients_after_cleanup(tmp_path, isolated_cl
         assert c["phases"]["disposed"] >= clocks["mono_end"]
         assert clocks["mono_ms"] == pytest.approx((clocks["mono_end"] - clocks["mono_start"]) * 1000)
         assert clocks["gap_ms"] == pytest.approx(abs(clocks["wall_ms"] - clocks["mono_ms"]))
-        assert clocks["wall_start"] and clocks["wall_end"] and not clocks["deadline_reached"]
+        assert clocks["wall_start"] and clocks["wall_end"] and clocks["deadline_reached"] is False
     assert clients[1]["clocks"]["backwards"] and clients[1]["clocks"]["gap_over_25"]
+
+
+def test_selftest_early_deadline_is_not_wall_rejection(tmp_path, isolated_client_processes, monkeypatch):
+    target = tmp_path / "ci"
+    monkeypatch.setenv("PHASE101_GROUP_DIAGNOSTICS", str(target))
+
+    def expire(tmp, key, **scenario):
+        if key == "1":
+            scenario["wait_for_deadline_timer"] = True
+        return isolated_client_processes(tmp, key, **scenario)
+
+    with pytest.raises(AssertionError, match="http_start_budget_exhausted"):
+        _diagnostic_selftest(tmp_path, expire)
+    artifact, = target.glob("phase101-group-*.json")
+    evidence = json.loads(artifact.read_text(encoding="utf-8"))
+    assert evidence["selftest_stage"] == "expected_wall_rejection"
+    clients = evidence["clients"]
+    assert [c["returncode"] for c in clients] == [0, 2, 0]
+    assert all(c["reaped"] and c["cleanup_complete"] for c in clients)
+    c = clients[1]
+    assert c["error_code"] == "http_start_budget_exhausted" and c["deadline_timer_cancelled"]
+    assert c["http_call_made"] is False and c["wall_sampled"] is False
+    assert c["wall_injected"] is False and c["dual_clock_complete"] is False
+    assert c["last_stage"] == "coordination_wait" and c["last_completed"] == "fixture_initialized"
+
+
+def test_group_partial_diagnostics_are_filtered_and_never_overwritten(tmp_path, monkeypatch):
+    target = tmp_path / "ci"
+    monkeypatch.setenv("PHASE101_GROUP_DIAGNOSTICS", str(target))
+    tracked = [(SimpleNamespace(pid=100+i, returncode=2), tmp_path, str(i), 0) for i in range(3)]
+    secret = "token=SECRET " + str(tmp_path)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="original"):
+            with capture_competition(tracked) as group:
+                group["selftest_stage"] = "diagnostic_assertions"
+                group["0"] = {"stdout": json.dumps({"ok": False, "raw_error_type": secret, "error_code": secret,
+                              "raw_error_message": secret, "response": secret, "clocks": {"wall_start": secret}}),
+                              "phases": {"phases": [{"stage": secret}]}, "terminated_at_teardown": secret}
+                group["1"] = {"stdout": "{", "cleanup_complete": False}
+                raise ValueError("original")
+    files = list(target.glob("phase101-group-*.json"))
+    assert len(files) == 2
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert "SECRET" not in text and tmp_path.name not in text
+        data = json.loads(text)
+        assert data["selftest_stage"] == "diagnostic_assertions"
+        assert [c["pid"] for c in data["clients"]] == [100, 101, 102]
+        for c in data["clients"]:
+            assert c["category"] == c["error_code"] == c["exception_type"] == "UNKNOWN"
+            assert c["wall_sampled"] is c["wall_injected"] is c["wall_rejected"] is None
+            assert c["http_call_made"] is c["deadline_timer_cancelled"] is None
+        assert data["clients"][1]["cleanup_complete"] is False
+        assert data["clients"][2]["cleanup_complete"] is None
+
+
+@pytest.mark.parametrize(("code", "kind", "category"), [
+    ("http_body_deadline_exceeded", None, "http_body_deadline_exceeded"),
+    ("http_start_coordination_uncertain", None, "other_known_rejection"),
+    (None, "System.Threading.Tasks.TaskCanceledException", "cancelled"),
+    (None, "System.IO.IOException", "read_error"),
+])
+def test_group_error_categories(tmp_path, code, kind, category):
+    process = SimpleNamespace(pid=101, returncode=2)
+    stdout = json.dumps({"ok": False, "error_code": code, "raw_error_type": kind})
+    path = write_group(tmp_path, [(process, tmp_path, "1", 0)], {"1": {"stdout": stdout}})
+    row, = json.loads(path.read_text(encoding="utf-8"))["clients"]
+    assert row["category"] == category
+    assert row["error_code"] == (code or "UNKNOWN")
+    assert row["exception_type"] == (kind or "UNKNOWN")
 
 
 def test_competition_evidence_is_failure_only_and_best_effort(tmp_path, monkeypatch):
@@ -364,12 +468,13 @@ def test_wall_clock_jump_never_upgrades_to_success(tmp_path, delta):
 
 def test_body_delay_over_budget_fails_without_retry(tmp_path):
     # Use the real request limit so cold setup does not replace the body-timeout path.
-    p, marker = _spawn(tmp_path, "body", body_ms=3000, budget_ms=2000)
+    p, marker = _spawn(tmp_path, "body", body_ms=3000, budget_ms=2000, observe_gate=True)
     result = _finish(p)
     assert marker.exists() and not result["ok"]
     assert p.returncode == 2 and result["http_call_made"]
     assert result["deadline_timer_cancelled"] is True
     assert result["raw_error_type"] in {"System.OperationCanceledException", "System.Threading.Tasks.TaskCanceledException"}
+    assert result["last_completed"] == "send_returned" and result["wall_sampled"] is False
     assert len(list(tmp_path.glob("*.call"))) == 1
 
 
