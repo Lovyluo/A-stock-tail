@@ -59,11 +59,33 @@ QUANTUM_CONTRACT = {
 }
 
 
+DAIRY_VERSION = "baostock_research_dairy_close_sample_v3"
+DAIRY_IDENTITIES = (
+    (17, "600127", "金健米业", "sh.600127", "上海证券交易所", "金健米业股份有限公司"),
+    (17, "605179", "一鸣食品", "sh.605179", "上海证券交易所", "浙江一鸣食品股份有限公司"),
+    (33, "300313", "天山生物", "sz.300313", "深圳证券交易所", "新疆天山畜牧生物工程股份有限公司"),
+)
+DAIRY_CONTRACT = {
+    **CONTRACT, "schema": DAIRY_VERSION, "codes": [item[3] for item in DAIRY_IDENTITIES],
+    "research_pool_sha256": "b2d3a27e4508044d75aa2982df3c40abb63fdf8fb6e9652575c6894523411e3c",
+    "comparison_sha256": "2de9e06ed758c7e5eb0d3c0c060871d5b2a8aab90a10acd1f726feb0e60025ad",
+    "identity_sha256": "ddf8bea8e4c572d716c56d5cdf1b91119d77f5841bc5af3382e4d31f0f6fece9",
+    "evidence_sha": "89682b5c0377efa12117c1816ecb383342924c0c",
+    "evidence_tree": "cc19ae3f63abbc3337a0ce99f6e8a52ceea32a29",
+    "calendar_rule": "LAST_21_TRADING_DATES_THROUGH_FIXED_CUTOFF",
+    "calendar_start": "2026-08-17", "cutoff": "2026-12-14",
+    "last_three": ["2026-12-10", "2026-12-11", "2026-12-14"],
+    "max_sdk_calls": 6, "max_sdk_messages": 6,
+}
+
+
 def _contract(version):
     if version == VERSION:
         return CONTRACT
     if version == QUANTUM_VERSION:
         return QUANTUM_CONTRACT
+    if version == DAIRY_VERSION:
+        return DAIRY_CONTRACT
     raise ValueError("unknown_close_sample_contract")
 
 
@@ -163,10 +185,98 @@ def _window(plan, stamp):
     return _stamp(plan["window_start"]) <= stamp < _stamp(plan["window_end"])
 
 
+def _source_key(row):
+    _require(type(row["market"]) is int, "source_market_invalid")
+    return row["market"], row["code"], row["name"]
+
+
+def _dairy_attribution(folder, sample, day):
+    batch = f"wp2b2-ths-{day.replace('-', '')}-01"
+    _require((sample["date"], sample["batch"]) == (day, batch), "sample_date_or_batch_mismatch")
+    attribution = _read(folder / f"{batch}.attribution.json", sample["anchor"])
+    stats = attribution["stats"]
+    _require(stats["requested"] == day and stats["batch"] == batch and stats["replay"] == "PASSED",
+             "attribution_provenance_mismatch")
+    index = _read(folder / f"{batch}.anchors.json", stats["index_sha256"])
+    _require(index["batch"] == batch and index["target"] == day and index["exit"] == 0
+             and index["completion_sha256"] == stats["completion_sha256"]
+             and _sha(index["returned_result"]) == index["returned_sha256"], "receipt_mismatch")
+    files = index["files"]
+    _require(any(f["file"] == "completion.json" and f["sha256"] == index["completion_sha256"]
+                 for f in files) and all(_sha(f["path"]) == f["sha256"] for f in files),
+             "sample_files_mismatch")
+    members = {_source_key(row) for row in attribution["rows"] if "乳业" in row["labels"]}
+    _require(all(row["date"] == day for row in attribution["rows"])
+             and members == {_source_key(row) for row in sample["members"]}, "sample_members_mismatch")
+    return members
+
+
+def _dairy_disclosures(folder, identity, dates):
+    pdfs = _read(folder / "pdf-evidence.json", identity["pdf_evidence_sha256"])
+    locators = _read(folder / "locator-receipts.json", identity["locator_receipts_sha256"])
+    periods = _read(folder / "period.json", identity["period_sha256"])["items"]
+    for item in [*pdfs, *locators]:
+        filename = item["file"]
+        _require(PureWindowsPath(filename).name == filename and
+                 _sha(folder / "official" / filename) == item["sha256"], "official_file_mismatch")
+    by_id = {doc["id"]: doc for doc in pdfs}
+    _require(len(by_id) == len(pdfs), "ambiguous_disclosure_id")
+    for expected, entry, locator, period in zip(
+            DAIRY_IDENTITIES, identity["identities"], locators, periods, strict=True):
+        actual = (*_source_key(entry["source"]), entry["id"], entry["exchange"], entry["issuer"])
+        _require(actual == expected and (locator["code"], locator["name"]) == expected[1:3]
+                 and period["code"] == expected[1], "static_identity_mismatch")
+        first, last = map(_day, period["period"].split("~"))
+        _require(first <= _day(identity["natural_range"][0]) <= _day(identity["natural_range"][1]) <= last
+                 and entry["range_status"] == "VERIFIED_STATIC_IDENTITY_ONLY"
+                 and entry["applicable_on"] == [{"date": d, "status": "VERIFIED"} for d in dates],
+                 "identity_period_insufficient")
+        proof = entry["proof"]
+        _require(proof and all(by_id[key]["code"] == expected[1] for key in proof)
+                 and entry["evidence"] == [{"id": key, "sha256": by_id[key]["sha256"]} for key in proof],
+                 "identity_proof_mismatch")
+
+
+def _dairy_evidence(paths):
+    """Follow the pinned A1 -> A2 -> A3 links, never paths from an unverified document."""
+    contract = DAIRY_CONTRACT
+    _require(set(paths) == {"a1", "a2", "a3"}, "dairy_evidence_paths_required")
+    a1, a2, a3 = (_local_path(paths[k], directory=True) for k in ("a1", "a2", "a3"))
+    pool = _read(a1 / "research-universe.json", contract["research_pool_sha256"])
+    comparison = _read(a2 / "comparison.json", contract["comparison_sha256"])
+    identity = _read(a3 / "identity.json", contract["identity_sha256"])
+    rules = pool["rules"]
+    _require(rules["approved_head"] == identity["sha"] == contract["evidence_sha"]
+             and rules["tree"] == identity["tree"] == contract["evidence_tree"]
+             and comparison["frozen_pool_sha256"] == identity["pool_sha256"] == contract["research_pool_sha256"]
+             and identity["a2_comparison_sha256"] == contract["comparison_sha256"], "evidence_link_mismatch")
+    frozen = [item[:3] for item in DAIRY_IDENTITIES]
+    _require(pool["status"] == "FROZEN" and pool["selected_label"] == comparison["topic"] == "乳业"
+             and [_source_key(r) for r in pool["members"]] == frozen
+             and [_source_key(r) for r in comparison["frozen"]] == frozen
+             and _sha(a1 / "eligible.json") == pool["eligible_sha256"]
+             and _sha(a1 / "shared-labels.json") == pool["shared_sha256"], "frozen_pool_mismatch")
+    samples = comparison["samples"]
+    _require([s["anchor"] for s in samples[:2]] == rules["inputs"], "attribution_link_mismatch")
+    dates = contract["last_three"]
+    first, second, third = [_dairy_attribution(folder, s, d)
+                            for folder, s, d in zip((a1, a1, a2), samples, dates, strict=True)]
+    through = first & second & third
+    _require(first | second == set(frozen) and through and through == {_source_key(r) for r in comparison["all_three"]}
+             and comparison["decision"] == "A" and comparison["through_necessary_condition"] is True,
+             "attribution_comparison_mismatch")
+    _require(identity["scope"] == "WP2-B2-A3_STATIC_IDENTITY_ONLY" and identity["authorized_for_capture"] is False
+             and identity["natural_range"] == [contract["calendar_start"], contract["cutoff"]],
+             "static_identity_scope_mismatch")
+    _dairy_disclosures(a3, identity, dates)
+
+
 def _validate(plan):
     contract = _contract(plan.get("schema"))
     extra = {"run_date", "window_start", "window_end", "output", "approved_sha",
              "identity_status", "scope", "sdk_wheel"}
+    if contract is DAIRY_CONTRACT:
+        extra.add("evidence_dirs")
     _require(set(plan) == set(contract) | extra, "invalid_plan_fields")
     _require(all(type(plan[k]) is type(v) and plan[k] == v for k, v in contract.items()),
              "plan_contract_mismatch")
@@ -178,9 +288,14 @@ def _validate(plan):
     _require(all(_attributes(p / ".git") is None for p in output.parents),
              "output_must_be_outside_repository")
     _require(re.fullmatch("[a-f0-9]{40}", plan["approved_sha"]), "plan_code_invalid")
+    size = {VERSION: "five", QUANTUM_VERSION: "four", DAIRY_VERSION: "three"}[plan["schema"]]
     _require(plan["identity_status"] == dict.fromkeys(contract["codes"], "SUPPORTED_STATIC"),
-             "five_identities_required" if contract is CONTRACT else "four_identities_required")
+             f"{size}_identities_required")
     _require(plan["scope"] in ("TEST_ONLY", "LIMITED_LIVE"), "plan_scope_invalid")
+    if contract is DAIRY_CONTRACT:
+        _require(day > _day(contract["cutoff"]), "run_must_follow_cutoff")
+        _require(plan["approved_sha"] != contract["evidence_sha"], "historical_sha_not_executable")
+        _dairy_evidence(plan["evidence_dirs"])
     if plan["scope"] == "LIMITED_LIVE":
         _require(_sha(plan["sdk_wheel"]) == WHEEL_SHA, "sdk_wheel_anchor_mismatch")
     else:
@@ -212,6 +327,8 @@ def _approval(plan, plan_sha, path, anchor):
 
 
 def _calendar_parameters(plan):
+    if plan["schema"] == DAIRY_VERSION:
+        return {"start_date": plan["calendar_start"], "end_date": plan["cutoff"]}
     day = _day(plan["run_date"])
     return {"start_date": str(day - timedelta(days=120)), "end_date": str(day - timedelta(days=1))}
 
@@ -231,6 +348,9 @@ def _sessions(value, plan):
              all(flag in ("0", "1") for _, flag in rows), "calendar_invalid_or_incomplete")
     sessions = sorted(d for d, flag in rows if flag == "1")
     _require(len(sessions) >= 21, "calendar_fewer_than_21_sessions")
+    if plan["schema"] == DAIRY_VERSION:
+        _require([d for d, _ in rows] == sorted(expected) and sessions[-3:] == plan["last_three"],
+                 "calendar_order_or_fixed_tail_mismatch")
     return sessions[-21:]
 
 
@@ -239,10 +359,12 @@ def _daily_parameters(code, sessions):
             "frequency": "d", "adjustflag": "2"}
 
 
-def _check_daily(value, code, sessions):
+def _check_daily(value, code, sessions, *, ordered=False):
     _require(value["fields"] == FIELDS.split(","), "daily_fields_mismatch")
     rows = _strings(value["rows"], 5)
     _require(len(rows) == 21 and {r[0] for r in rows} == set(sessions), "daily_coverage_or_duplicate")
+    if ordered:
+        _require([r[0] for r in rows] == sessions, "daily_order_mismatch")
     for _, native_code, close, adjustflag, _ in rows:
         _require(native_code == code and adjustflag == "2", "daily_identity_or_adjustment")
         try:
@@ -389,7 +511,7 @@ def _capture(root, task, io_factory, *, write=seal):
         sessions = _sessions(invoke("calendar", io["calendar"], _calendar_parameters(plan)), plan)
         for code in _contract(plan["schema"])["codes"]:
             response = invoke(code, io["daily"], _daily_parameters(code, sessions))
-            _check_daily(response, code, sessions)
+            _check_daily(response, code, sessions, ordered=plan["schema"] == DAIRY_VERSION)
     except Exception as exc:
         errors.append(f"{gate.stage or 'prepare'}:{type(exc).__name__}:{exc}")
     finally:
@@ -451,6 +573,12 @@ def _replay(root, intent, report):
     _require(all(plan.get(k) == v and type(plan[k]) is type(v) for k, v in contract.items()),
              "replay_plan_mismatch")
     _require(plan["identity_status"] == dict.fromkeys(codes, "SUPPORTED_STATIC"), "replay_identity_unproven")
+    if contract is DAIRY_CONTRACT:
+        _require(_validate(plan) == root, "replay_output_mismatch")
+        live = plan["scope"] == "LIMITED_LIVE"
+        auth, fixture = intent["approval_sha256"], intent["fixture_sha256"]
+        _require((fixture if live else auth) is None and re.fullmatch("[a-f0-9]{64}", auth if live else fixture),
+                 "replay_scope_mismatch")
     start, work, hard = (intent[k] for k in ("start", "work_deadline", "hard_deadline"))
     _require(math.isfinite(start) and work == start + 115 and hard == work + 5, "intent_deadline_invalid")
     process = report["process"]
@@ -466,6 +594,11 @@ def _replay(root, intent, report):
              worker["observed_messages"] == contract["max_sdk_messages"] and worker["observed_connections"] == 1,
              "incomplete_or_failed_execution")
     finished = _clock(worker["clock"], start, work)
+    if contract is DAIRY_CONTRACT:
+        _require(worker["calls_by_stage"] == dict.fromkeys(messages, 1)
+                 and all(report["counts"][k] == worker[k] for k in
+                         ("logical_calls", "observed_messages", "observed_connections")),
+                 "dairy_dispatch_counts_mismatch")
     sessions = None
     previous = start
     required = {"intent.json", "worker-result.json", "login-connection.json"}
@@ -494,7 +627,7 @@ def _replay(root, intent, report):
         if stage == "calendar":
             sessions = _sessions(returned, plan)
         elif stage in codes:
-            _check_daily(returned, stage, sessions)
+            _check_daily(returned, stage, sessions, ordered=contract is DAIRY_CONTRACT)
     _require(set(report["files"]) == required, "unexpected_stage_evidence")
     return sessions
 
@@ -602,7 +735,7 @@ def main(argv=None):
     parser.add_argument("--approval-sha")
     parser.add_argument("--output")
     parser.add_argument("--confirmation-sha")
-    parser.add_argument("--contract", choices=(VERSION, QUANTUM_VERSION),
+    parser.add_argument("--contract", choices=(VERSION, QUANTUM_VERSION, DAIRY_VERSION),
                         help="Contract to describe; execution is bound by the plan schema.")
     args = parser.parse_args(argv)
     try:
