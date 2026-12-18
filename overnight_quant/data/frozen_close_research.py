@@ -10,6 +10,8 @@ CONFIRMATION_SHA = "ca8145e41a07ac4c96ec339afeb809ce4c5746258c61e482f3607908684c
 ANALYSIS_SHA = "965129adf03afb2aa3e936f89756158ca9a82f4612755ce54e955a163bae19fb"
 WINDOWS = ("C5", "C10", "C20")
 QUANTUM_BATCH = "quantum-four-close-live-20261210-1340"
+DAIRY_BATCH = "dairy-20261214-pr80-01"
+DAIRY_CONFIRMATION_SHA = "ec96f7698729d715d8ec730e2d6d0d8399fb8ec33de5f33316b0d1eb8d709df9"
 QUANTUM_CONFIRMATION_SHA = "02cef1e9a2a21bd6aab4a7e175a688869f87bd65d6412eac58f42a877249f381"
 QUANTUM_VERIFICATION_SHA = "4f636feeb94a3a64f8ddf366248a8191ffc4696367ffaf5012ebd7c610350ea5"
 QUANTUM_ANALYSIS_SHA = "f47f0185d459b81cba1d627193a106a1f9ec4e045497e08b919cee8b16d0ee56"
@@ -123,6 +125,56 @@ def group_extrema(securities):
     return result
 
 
+def _metrics(computed):
+    values = computed["normalized"]
+    exact = {f"C{n}": 100 * (values[-1] / values[-n-1] - 1) for n in (5, 10, 20)}
+    exact["max_close_drawdown"] = computed["maximum_drawdown"]["pct"]
+    exact["D_relative_to_sample_high"] = computed["relative_to_high"]["pct"]
+    return exact
+
+
+def load_dairy_study(capture_dir, report, theme):
+    """Replay the pinned live capture and bind all three selected THS indexes to A2."""
+    capture = sealed._local_path(capture_dir, directory=True)
+    replay = sealed.verify(capture, DAIRY_CONFIRMATION_SHA)
+    if replay["status"] != "COMPLETE" or replay["scope"] != "LIMITED_LIVE":
+        raise ValueError("dairy_replay_incomplete")
+    confirmation = sealed._read(capture / "confirmation.json", DAIRY_CONFIRMATION_SHA)
+    files = sealed._read(capture / "report.json", confirmation["report_sha256"])["files"]
+    plan = sealed._read(capture / "intent.json", files["intent.json"])["plan"]
+    dates = replay["trading_dates"]
+    if (capture.name != DAIRY_BATCH or plan["schema"] != sealed.DAIRY_VERSION
+            or dates[-3:] != plan["last_three"] or theme.label != "乳业"):
+        raise ValueError("dairy_contract_mismatch")
+
+    folders = plan["evidence_dirs"]
+    comparison = sealed._read(sealed._local_path(folders["a2"], directory=True) / "comparison.json",
+                              plan["comparison_sha256"])
+    for sample, history, folder in zip(comparison["samples"], report.histories, ("a1", "a1", "a2"), strict=True):
+        directory = sealed._local_path(folders[folder], directory=True)
+        stats = sealed._read(directory / (sample["batch"] + ".attribution.json"), sample["anchor"])["stats"]
+        if (history["index_sha256"] != stats["index_sha256"] or history["batch_id"] != sample["batch"]
+                or history["request_target_date"] != sample["date"]):
+            raise ValueError("dairy_sample_mismatch")
+
+    members = []
+    for market, number, name, code, exchange, issuer in sealed.DAIRY_IDENTITIES:
+        anchor = files[f"{code}-return.json"]
+        raw = sealed._read(capture / f"{code}-return.json", anchor)
+        sealed._check_daily(raw, code, dates, ordered=True)
+        points = [dict(zip(raw["fields"], row, strict=True)) for row in raw["rows"]]
+        computed = close_path(dates, [row["close"] for row in points])
+        records = [dict(r, batch_id=h["batch_id"]) for h, rows in zip(report.histories[:2], theme.records[:2])
+                   for r in rows if (r["market_raw"], r["code_raw"], r["name_raw"]) == (market, number, name)]
+        members.append({
+            "identity": code, "name": name, "received_at": raw["at"], "source_sha256": anchor,
+            "endpoints": points, "path": computed, "metrics": _metrics(computed), "attribution": records,
+            "disclosure_dates": f"静态身份适用范围：{plan['calendar_start']} 至 {plan['cutoff']}",
+            "disclosure": f"{exchange} · {issuer}。仅核对证券身份，未据此确认乳业业务归属或交易风险。",
+        })
+    return {"batch": DAIRY_BATCH, "dates": dates, "D": dates[-1], "label": theme.label, "securities": members}
+
+
 def load_quantum_study(capture_dir, analysis_path, pool_path, verification_path):
     from overnight_quant.data.ths_history_clues import load_history
 
@@ -178,10 +230,7 @@ def load_quantum_study(capture_dir, analysis_path, pool_path, verification_path)
                     or row["row_date_raw"] != day or row["acquired_at"] != at):
                 raise ValueError("quantum_attribution_record_mismatch")
         computed = close_path(date_series, [row["close"] for row in points])
-        values = computed["normalized"]
-        exact = {f"C{n}": 100 * (values[-1] / values[-n-1] - 1) for n in (5, 10, 20)}
-        exact["max_close_drawdown"] = computed["maximum_drawdown"]["pct"]
-        exact["D_relative_to_sample_high"] = computed["relative_to_high"]["pct"]
+        exact = _metrics(computed)
         if any(Fraction(*map(int, learned["metrics"][key]["pct_exact"])) != value for key, value in exact.items()):
             raise ValueError("quantum_study_arithmetic_mismatch")
         members.append({

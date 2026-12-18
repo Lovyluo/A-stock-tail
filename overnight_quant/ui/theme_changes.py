@@ -8,6 +8,7 @@ import re
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.ui import frozen_close_research as prices
+from overnight_quant.ui import theme_discovery
 from overnight_quant.ui import theme_relative_strength as relative
 from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches
 
@@ -15,20 +16,24 @@ from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_
 # spanning unrelated captures. Paths and trusted digests still come from the catalog.
 DECEMBER = {day: f"ths-date-{day.replace('-', '')}-01"
             for day in ("2026-12-07", "2026-12-08", "2026-12-09")}
+DAIRY = {day: f"wp2b2-ths-{day.replace('-', '')}-01"
+         for day in ("2026-12-10", "2026-12-11", "2026-12-14")}
+GROUPS = (DAIRY, DECEMBER, MULTI_DAY_BATCHES)
 MOVES = ("提及范围扩大", "提及范围收缩", "数量占比反向")
 
 
 def configured():
     try:
-        return bool(set(DECEMBER.values()).intersection(_configured_batches()))
+        batches = _configured_batches()
+        return any(set(group.values()).intersection(batches) for group in GROUPS)
     except (TypeError, ValueError):
         return True  # Show a rejection, not a different successful study.
 
 
 def _groups(batches):
     choices = {}
-    for group in (DECEMBER, MULTI_DAY_BATCHES):
-        if group is not DECEMBER and not set(group.values()).intersection(batches):
+    for group in GROUPS:
+        if not set(group.values()).intersection(batches):
             continue
         dates = list(group)
         for days in (dates, dates[:2], dates[1:]):
@@ -49,9 +54,7 @@ def _counts(theme):
     return " → ".join(str(len(group)) if group else "未见" for group in theme.members)
 
 
-def _overview(st, report, days):
-    stats = report.summary()
-    n, fixed = stats["total"], stats["fixed"]
+def _samples(st, report):
     rows = []
     for history, total in zip(report.histories, report.totals):
         received = datetime.fromisoformat(history["response_completed_at"]).strftime("%m/%d %H:%M:%S")
@@ -59,6 +62,11 @@ def _overview(st, report, days):
                     f'<small>{history["received_records"]} 条 · {received} 取得</small></div>')
     st.html('<div class="tc-samples">' + "".join(rows) + '</div>')
     st.caption("THS 历史样本 · 标记日与取得时间（北京）分列。覆盖未知，样本量可变，不能判断市场强弱。")
+
+
+def _overview(st, report, days):
+    stats = report.summary()
+    n, fixed = stats["total"], stats["fixed"]
     moves = stats["movements"]
     metrics = [("至少两份出现", stats["repeated"], n)]
     if len(days) == 3:
@@ -216,17 +224,26 @@ def _price_scope(study, theme, report):
             else f"已有价格研究覆盖固定{count}股，仅代表本次研究对象。")
 
 
+def _study_label(dates):
+    if dates == list(DAIRY) and os.environ.get("FROZEN_DAIRY_CAPTURE"):
+        return "乳业"
+    if dates[:2] == list(DECEMBER)[:2] and os.environ.get(prices.QUANTUM_CONFIG):
+        return "量子科技"
+
+
 def _prices(st, theme, report, scope, days):
-    raw = os.environ.get(prices.QUANTUM_CONFIG)
     dates = [h["request_target_date"] for h in report.histories]
-    if not raw or theme.label != "量子科技" or dates[:2] != list(DECEMBER)[:2]:
+    if theme.label != _study_label(dates):
         _detail(st, theme, report, days, without_prices=True)
         st.caption("价格研究 · 暂无可比材料")
         return
     try:
-        study = prices.load_quantum(raw)
+        if dates == list(DAIRY):
+            study = prices.research.load_dairy_study(os.environ["FROZEN_DAIRY_CAPTURE"], report, theme)
+        else:
+            study = prices.load_quantum(os.environ[prices.QUANTUM_CONFIG])
         note = _price_scope(study, theme, report)
-        observations = compare(theme, study, dates) if dates == list(DECEMBER) else None
+        observations = compare(theme, study, dates) if len(dates) == 3 else None
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError):
         st.info("独立价格材料未通过核对，已停止整组价格比较。以下仅展示来源归因。")
         _detail(st, theme, report, days)
@@ -268,12 +285,14 @@ _STYLE = """
 """
 
 
-def render(st):
-    st.html('<h1 style="font-size:1.7rem;padding:0;margin:0">题材变化观察</h1>')
+def render(st, *, discovery=False):
+    title = '题材发现 <small style="font-size:14px;font-weight:400">历史题材变化观察</small>' if discovery else "题材变化观察"
+    st.html(f'<h1 style="font-size:1.7rem;padding:0;margin:0">{title}</h1>')
     try:
         batches = _configured_batches()
         groups = _groups(batches)
-        group = st.selectbox("历史样本组", list(groups), key="tc_group", label_visibility="collapsed")
+        group = st.selectbox("历史样本组", list(groups), key="tc_group", label_visibility="collapsed",
+                             on_change=theme_discovery.clear_selection)
         selection = groups[group]
         report = load_group(selection, batches)
         current = _configured_batches()
@@ -285,13 +304,17 @@ def render(st):
     days = [h["request_target_date"][5:] for h in report.histories]
     scope = ":".join(h["index_sha256"] for h in report.histories)
     st.html(_STYLE)
-    _overview(st, report, days)
-    left, right = st.columns([2, 3], gap="large")
-    with left:
-        theme = _picker(st, report, scope)
+    _samples(st, report)
+    if discovery:
+        theme = theme_discovery.pick(st, report, scope, _study_label(list(selection)))
+        right = st
+    else:
+        _overview(st, report, days)
+        left, right = st.columns([2, 3], gap="large")
+        with left:
+            theme = _picker(st, report, scope)
     if theme:
-        with right:
-            comparison = _prices(st, theme, report, scope, days)
+        comparison = _prices(right, theme, report, scope, days)
         if comparison:
             relative.render(st, theme, report, scope, *comparison)
             with st.expander("题材提及范围与成员变化"):

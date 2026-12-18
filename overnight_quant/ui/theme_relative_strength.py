@@ -46,11 +46,12 @@ def summary(st, theme, days, observations, note):
 
     hits = [row for row in rows if not row.missing]
     selected = names(hits) if hits else "完整比较后，暂无符合条件的对象"
-    st.html(f'<div class="tc-fact">关联与相对表现均延续<br><strong style="font-size:22px">{selected}</strong>'
-            '<br>三份均有关联，两段均上涨且严格高于各段四股中位数。</div>')
-    for label in ("相对表现改善", "相对表现减弱"):
+    st.html(f'<div class="tc-fact">关联与相对表现均延续 · {len(hits)} / {len(rows)}<br>'
+            f'<strong style="font-size:20px">{selected}</strong>'
+            '<br>条件：三份均有关联，两段均上涨且严格高于各段组内中位数。</div>')
+    for label in dict.fromkeys(row.classification for row in rows):
         st.html(f'<div class="tc-line"><b>{label}</b>　{names(r for r in rows if r.classification == label)}</div>')
-    st.caption("事后研究条件，未经独立样本验证。相对位置变化不等于绝对涨跌，也不代表市场或行业表现。")
+    st.caption("事后历史比较。组内位置变化不等于绝对涨跌，也不代表市场或行业表现。")
 
 
 _STYLE = """
@@ -81,7 +82,7 @@ _STYLE = """
 def _table(st, theme, observations, stocks, dates):
     periods = [f"{a[5:]} → {b[5:]}" for a, b in zip(dates, dates[1:])]
     first = next(iter(observations.values()))
-    st.markdown("**固定四股对照**　·　按冻结名单顺序")
+    st.markdown(f"**固定 {len(stocks)} 股对照**　·　按冻结名单顺序")
     st.html('<div class="rs-medians">' + "".join(
         f"<span>{period}<b>中位数 {signed(leg.midpoint)}</b></span>"
         for period, leg in zip(periods, (first.first, first.second))) + "</div>")
@@ -90,20 +91,23 @@ def _table(st, theme, observations, stocks, dates):
     for code, row in observations.items():
         _, number, name = row.source
         cells = [f'<div class="rs-who"><b>{escape(name)} {number}</b>'
-                 f'<small>{association(theme, row.source)}</small></div>']
+                 f'<small>{association(theme, row.source)} · 排名 {row.first.position} → {row.second.position}</small></div>']
         for period, leg in zip(periods, (row.first, row.second)):
             rank = ("并列" if leg.tied else "") + f"第 {leg.position}"
             gap = signed(leg.gap).removesuffix("%")
             cells.append(f'<div><small class="rs-mobile">{period}</small><b>{signed(leg.change)}</b> · {rank}'
                          f'<small>差 {gap} 个百分点</small></div>')
         reason = "未入选：" + "、".join(row.missing) if row.missing else "符合全部延续条件"
+        if row.first.position > row.second.position and not row.first.gap:
+            reason += "；名次改善，但前段等于中位数，不满足两段严格高于中位数"
         cells.append(f'<div class="rs-why"><strong>{row.direction} · {row.classification}</strong>'
                      f'<small>{reason}</small></div>')
         drawdown = research.percent(stocks[code]["metrics"]["max_close_drawdown"])
         cells.append(f'<div class="rs-risk"><small class="rs-mobile">最大收盘回撤</small>{drawdown}</div>')
         html.append('<div class="rs-row">' + "".join(cells) + "</div>")
     st.html("".join(html))
-    st.caption("差 = 个股变化 − 同段中位数（四股中间两项的均值）。每段由高到低，同值并列；"
+    middle = "中间两项的均值" if len(stocks) % 2 == 0 else "排序后的中间值"
+    st.caption(f"差 = 个股变化 − 同段中位数（{middle}）。每段由高到低，同值并列；"
                "按未舍入值比较。回撤仅指 21 点样本内最大收盘回撤。")
 
 
@@ -139,7 +143,7 @@ def render(st, theme, report, scope, study, observations):
     prices._chart(st, code, stock["endpoints"], stock["path"]["normalized"], batch="relative:" + scope)
     st.caption(f"BaoStock · {dates[0]} 至 {study['D']} 前复权收盘，首点 = 100。"
                f"取得 {prices._time(stock['received_at'])}（北京）。状态语义 UNKNOWN，可交易性未核验。")
-    st.markdown("**公司披露与风险**")
+    st.markdown("**证券身份与风险**" if study["batch"] == research.DAIRY_BATCH else "**公司披露与风险**")
     st.caption(stock["disclosure_dates"].replace(" effective", "（生效）"))
     st.text(stock["disclosure"])
     st.markdown("**题材归因原文**")
@@ -153,12 +157,13 @@ def render(st, theme, report, scope, study, observations):
     for key in sorted(union):
         market, number, name = key
         seen = "、".join(d[5:] for d, group in zip(dates[-3:], theme.members) if key in group)
-        status = "固定四股" if key in covered else "尚无本组可比价格材料"
+        status = "固定组内" if key in covered else "尚无本组可比价格材料"
         with st.expander(f"{name} {number} · {association(theme, key)} · {status}"):
             st.caption(f"市场原值 {market} · 提及日期 {seen}")
             _evidence(st, theme, report, key)
     st.caption("未见不等于退出，未覆盖的对象不按零计算。")
     with st.expander("价格核验详情"):
-        st.json({"批次": study["batch"], "确认": research.QUANTUM_CONFIRMATION_SHA,
-                 "核验": research.QUANTUM_VERIFICATION_SHA, "收盘材料": {
+        anchors = ({"确认": research.DAIRY_CONFIRMATION_SHA} if study["batch"] == research.DAIRY_BATCH
+                   else {"确认": research.QUANTUM_CONFIRMATION_SHA, "核验": research.QUANTUM_VERIFICATION_SHA})
+        st.json({"批次": study["batch"], **anchors, "收盘材料": {
                      k: s["source_sha256"] for k, s in stocks.items()}})

@@ -1,4 +1,4 @@
-"""Offline evidence-first homepage. No discovery, refresh, ranking or store writes."""
+"""Offline historical discovery. No refresh, market ranking or store writes."""
 from overnight_quant.data.concept_batch_explanation import field_evidence
 from overnight_quant.data.concept_batch_observation import load_batch
 from overnight_quant.ui.concept_batch_observation import _catalog, require_catalog_selection
@@ -43,15 +43,32 @@ def render(st):
     [data-testid="stMarkdownContainer"], [data-testid="stCaptionContainer"] {
         overflow-wrap: anywhere;
     }
+    .st-key-historical_research_view [role="radiogroup"] {gap:0;border-bottom:1px solid #89979855}
+    .st-key-historical_research_view [role="radiogroup"] label {
+        padding:6px 12px;margin:0;border-bottom:3px solid transparent;
+    }
+    .st-key-historical_research_view [role="radiogroup"] label:has(input:checked) {
+        color:light-dark(#08685e,#70deca);border-color:#169282;font-weight:600;
+    }
+    .st-key-historical_research_view [role="radiogroup"] label:focus-within {outline:2px solid #169282}
+    .st-key-historical_research_view [role="radiogroup"] label > div:first-child {
+        position:absolute;opacity:0;width:1px;height:1px;
+    }
+    .st-key-historical_research_view [role="radiogroup"] label > div:last-child {padding:0}
+    @media(max-width:640px){
+        .st-key-historical_research_view [role="radiogroup"] label {padding:6px 7px}
+    }
     </style>""", unsafe_allow_html=True)
     from overnight_quant.ui import theme_changes
+    from overnight_quant.ui import theme_discovery
     from overnight_quant.ui.frozen_close_research import render as render_prices
     from overnight_quant.ui.ths_history_clues import render as render_clues
     if theme_changes.configured():
-        view = st.radio("历史研究", ["题材变化", "价格研究", "归因浏览"],
-                        horizontal=True, key="historical_research_view", label_visibility="collapsed")
-        if view == "题材变化":
-            theme_changes.render(st)
+        view = st.radio("历史研究", ["题材发现", "题材变化", "价格研究", "归因浏览"],
+                        horizontal=True, key="historical_research_view", label_visibility="collapsed",
+                        on_change=theme_discovery.clear_selection)
+        if view in ("题材发现", "题材变化"):
+            theme_changes.render(st, discovery=view == "题材发现")
             return
         if view == "价格研究":
             render_prices(st)
