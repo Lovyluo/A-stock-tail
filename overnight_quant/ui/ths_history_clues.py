@@ -139,6 +139,10 @@ def render(st):
         st.error(f"历史线索拒绝读取：{type(exc).__name__}: {exc}")
         return
 
+    render_sample(st, history, heading)
+
+
+def render_sample(st, history, heading):
     # A different verified batch must remount its controls in the browser.
     batch_scope = f"{history['batch_id']}:{history['index_sha256']}"
     heading.title(_history_title(history))
