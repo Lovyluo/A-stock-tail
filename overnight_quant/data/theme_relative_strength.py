@@ -1,4 +1,4 @@
-"""Compatibility adapter for the original, strictly bound price study."""
+"""Map each admitted price batch to its exact frozen comparison cohort."""
 from fractions import Fraction
 
 from overnight_quant.data import frozen_close_research as prices
@@ -10,10 +10,17 @@ __all__ = ["association", "compare"]
 
 def compare(theme: Theme, study, days):
     """Consume the verified loader result, never reselect by return or infer an exchange."""
-    codes = prices.sealed.QUANTUM_CODES
+    if study["batch"] == prices.DAIRY_BATCH:
+        codes = prices.sealed.DAIRY_CONTRACT["codes"]
+        if list(days) != prices.sealed.DAIRY_CONTRACT["last_three"] or theme.label != "乳业":
+            raise ValueError("dairy_scope_mismatch")
+    elif study["batch"] == prices.QUANTUM_BATCH:
+        codes = prices.sealed.QUANTUM_CODES
+    else:
+        raise ValueError("incomplete_relative_group")
     stocks = study["securities"]
     dates = study["dates"]
-    if (study["batch"] != prices.QUANTUM_BATCH or theme.label != study["label"]
+    if (theme.label != study["label"]
             or len(days) != 3 or len(theme.members) != 3 or len(dates) != 21
             or list(days) != dates[-3:] or study["D"] != days[-1]
             or dates != sorted(set(dates)) or len(stocks) != len(codes)

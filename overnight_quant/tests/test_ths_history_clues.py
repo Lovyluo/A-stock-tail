@@ -294,6 +294,9 @@ def test_multi_day_dashboard_exact_groups_trace_and_changed_anchor(monkeypatch, 
     monkeypatch.setattr(offline_observation, "DEFAULT_STORE", tmp_path / "user-store")
     guard = AppTestNetworkGuard(monkeypatch)
     app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=15).run()
+    view = next(x for x in app.radio if x.label == "历史研究")
+    assert view.value == "题材发现"
+    view.set_value("归因浏览").run()
     assert not app.exception and app.title[0].value == "多日题材线索"
     assert any("规模不一致、覆盖未知" in c.value for c in app.caption)
     assert next(x for x in app.selectbox if x.label == "查看题材的来源记录").options == ["共同"]
