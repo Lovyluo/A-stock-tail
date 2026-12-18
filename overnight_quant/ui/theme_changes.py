@@ -5,15 +5,15 @@ from html import escape
 import os
 import re
 
+from overnight_quant.data import theme_registry as registry
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.ui import frozen_close_research as prices
 from overnight_quant.ui import theme_discovery
 from overnight_quant.ui import theme_relative_strength as relative
-from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches
+from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches, render_sample
 
-# Only these reviewed groups and their adjacent pairs are offered, never a date picker
-# spanning unrelated captures. Paths and trusted digests still come from the catalog.
+# Legacy environment catalogs have no series metadata. Keep their reviewed groups.
 DECEMBER = {day: f"ths-date-{day.replace('-', '')}-01"
             for day in ("2026-12-07", "2026-12-08", "2026-12-09")}
 DAIRY = {day: f"wp2b2-ths-{day.replace('-', '')}-01"
@@ -23,6 +23,8 @@ MOVES = ("提及范围扩大", "提及范围收缩", "数量占比反向")
 
 
 def configured():
+    if registry.CONFIG in os.environ:
+        return True
     try:
         batches = _configured_batches()
         return any(set(group.values()).intersection(batches) for group in GROUPS)
@@ -224,7 +226,10 @@ def _price_scope(study, theme, report):
             else f"已有价格研究覆盖固定{count}股，仅代表本次研究对象。")
 
 
-def _study_label(dates):
+def _study_label(dates, batches):
+    expected = {**DECEMBER, **DAIRY}
+    if any(expected.get(day) != batch for day, batch in zip(dates, batches, strict=True)):
+        return None
     if dates == list(DAIRY) and os.environ.get("FROZEN_DAIRY_CAPTURE"):
         return "乳业"
     if dates[:2] == list(DECEMBER)[:2] and os.environ.get(prices.QUANTUM_CONFIG):
@@ -233,7 +238,7 @@ def _study_label(dates):
 
 def _prices(st, theme, report, scope, days):
     dates = [h["request_target_date"] for h in report.histories]
-    if theme.label != _study_label(dates):
+    if theme.label != _study_label(dates, [h["batch_id"] for h in report.histories]):
         _detail(st, theme, report, days, without_prices=True)
         st.caption("价格研究 · 暂无可比材料")
         return
@@ -285,7 +290,88 @@ _STYLE = """
 """
 
 
+def _latest_header(st):
+    st.html("""<style>
+    .st-key-tc_toolbar [data-testid="stHorizontalBlock"] {flex-wrap:nowrap;align-items:center;gap:6px}
+    .st-key-tc_toolbar [data-testid="stColumn"] {min-width:0!important}
+    .st-key-tc_toolbar [data-testid="stColumn"]:last-child {flex:0 0 auto!important;width:auto!important}
+    .tc-current {color:light-dark(#076957,#6ae0cb);font-size:14px;font-weight:600}
+    .tc-current small {color:light-dark(#52616c,#c0cbd5);font-weight:400;font-size:13px}
+    @media(max-width:640px){.tc-current small {display:block}}
+    </style>""")
+    title, action = st.container(key="tc_toolbar").columns([3, 1])
+    title.html('<h1 style="font-size:1.6rem;padding:0;margin:0">题材发现</h1>')
+    return action.button("检查最新材料", icon=":material/refresh:",
+                         help="仅核验本机已登记的封存样本，不联网。")
+
+
+def _registered(st, path, discovery):
+    refresh = _latest_header(st) if discovery else False
+    if not discovery:
+        st.title("题材变化观察")
+    previous = st.session_state.get("tc_registration", ())
+    history_only = False
+    try:
+        samples = registry.read_registry(path)
+        if not set(previous).issubset(samples):
+            raise ValueError("registration_removed_or_replaced")
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        st.error("本地登记清单未通过核对。请检查文件、日期、重复批次及原有登记。无法确认最新结果。")
+        with st.expander("维护详情"):
+            st.text(str(exc) if type(exc) is ValueError else type(exc).__name__)
+        if refresh:
+            st.session_state.pop("tc_review_only", None)
+        if not previous or not st.toggle("仅回看上次登记的历史窗口", key="tc_review_only"):
+            theme_discovery.clear_selection()
+            return
+        samples = previous
+        history_only = True
+
+    changed = samples != previous
+    if refresh or changed:
+        # Clearing the server value alone leaves the previous option in the browser.
+        st.session_state.tc_revision = st.session_state.get("tc_revision", 0) + 1
+        theme_discovery.clear_selection()
+    st.session_state.tc_registration = samples
+    choices = registry.windows(samples)
+    latest = None if history_only else next(iter(choices))
+    window_key = f"tc_recent_group:{st.session_state.tc_revision}:{history_only}"
+    group = st.selectbox("观察窗口", list(choices), key=window_key, label_visibility="collapsed",
+                         format_func=lambda k: ("最近 · " if k == latest else "历史 · ") + k,
+                         on_change=theme_discovery.clear_selection)
+    window = choices[group]
+    try:
+        report, histories = registry.load_window(window)
+        if not history_only and registry.read_registry(path) != samples:
+            raise ValueError("registration_changed_during_read")
+    except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError, AttributeError, RecursionError) as exc:
+        theme_discovery.clear_selection()
+        st.error(f"{window[-1].day} 截止的窗口材料缺失、身份冲突或核验失败，已停止展示。"
+                 "没有跳过样本，可在上方明确选择其他历史窗口。")
+        with st.expander("维护详情"):
+            st.text(type(exc).__name__)
+            st.json([{"日期": x.day, "批次": x.batch, "外部锚点": x.anchor} for x in window])
+        return
+    if history_only:
+        status = "仅历史回看 · 已重新核验原件"
+    elif group != latest:
+        status = f"历史窗口 · 最新登记 {samples[-1].day}"
+    elif changed and previous:
+        status = "已更新 · 本地核验通过"
+    else:
+        status = "已检查 · 无新增材料" if refresh else "最新登记 · 核验通过"
+    acquired = datetime.fromisoformat(histories[-1]["response_completed_at"]).strftime("%Y-%m-%d %H:%M:%S")
+    st.html(f'<div class="tc-current">{status}<small>　末份标记 {window[-1].day} · {acquired} 取得（北京）</small></div>')
+    if report is None:
+        st.info("本窗口仅有一份历史样本，缺少比较依据。以下只展示来源原文。")
+        render_sample(st, histories[0], st.empty())
+        return
+    _render_report(st, report, discovery, prefix=window_key + ":")
+
+
 def render(st, *, discovery=False):
+    if registry.CONFIG in os.environ:
+        return _registered(st, os.environ[registry.CONFIG], discovery)
     title = '题材发现 <small style="font-size:14px;font-weight:400">历史题材变化观察</small>' if discovery else "题材变化观察"
     st.html(f'<h1 style="font-size:1.7rem;padding:0;margin:0">{title}</h1>')
     try:
@@ -301,12 +387,17 @@ def render(st, *, discovery=False):
     except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError):
         st.error("所选样本缺失或核验未通过，已停止整组比较。未替换日期或沿用旧结果。")
         return
-    days = [h["request_target_date"][5:] for h in report.histories]
-    scope = ":".join(h["index_sha256"] for h in report.histories)
+    _render_report(st, report, discovery)
+
+
+def _render_report(st, report, discovery, prefix=""):
+    dates = [h["request_target_date"] for h in report.histories]
+    days = [d[5:] for d in dates]
+    scope = prefix + ":".join(h["index_sha256"] for h in report.histories)
     st.html(_STYLE)
     _samples(st, report)
     if discovery:
-        theme = theme_discovery.pick(st, report, scope, _study_label(list(selection)))
+        theme = theme_discovery.pick(st, report, scope, _study_label(dates, [h["batch_id"] for h in report.histories]))
         right = st
     else:
         _overview(st, report, days)
@@ -321,7 +412,7 @@ def render(st, *, discovery=False):
                 _detail(st, theme, report, days)
     with st.expander("统计口径与核验详情"):
         st.caption("同一份同一标签按来源组合去重，保留完整原文。相对前份新见包括再次出现。"
-                   "数量和占比严格同向才判扩大或收缩。未见不补零。"
+                   "登记次序不代表连续交易日。数量和占比严格同向才判扩大或收缩。未见不补零。"
                    "用途依据 UNKNOWN，明文 HTTP，行内日期不证明当时已知。")
         st.json([{field: h[field] for field in ("batch_id", "index_sha256", "request_target_date",
                   "row_dates_raw", "source_top_level_time_raw", "response_completed_at")}
