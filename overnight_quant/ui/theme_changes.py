@@ -328,11 +328,13 @@ def _registered(st, path, discovery):
         history_only = True
 
     changed = samples != previous
-    if refresh or changed:
+    # Keep the window selector stable while inspecting a rejected candidate.
+    # This is UI state only; rollback checks always use tc_registration.
+    if refresh or samples != st.session_state.get("tc_candidate"):
         # Clearing the server value alone leaves the previous option in the browser.
         st.session_state.tc_revision = st.session_state.get("tc_revision", 0) + 1
         theme_discovery.clear_selection()
-    st.session_state.tc_registration = samples
+    st.session_state.tc_candidate = samples
     choices = registry.windows(samples)
     latest = None if history_only else next(iter(choices))
     window_key = f"tc_recent_group:{st.session_state.tc_revision}:{history_only}"
@@ -342,20 +344,27 @@ def _registered(st, path, discovery):
     window = choices[group]
     try:
         report, histories = registry.load_window(window)
+        if changed and group == latest:
+            # A first load or bulk append can include entries outside the latest window.
+            for sample in samples:
+                if sample not in previous and sample not in window:
+                    registry.load_window((sample,))
         if not history_only and registry.read_registry(path) != samples:
             raise ValueError("registration_changed_during_read")
     except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError, AttributeError, RecursionError) as exc:
         theme_discovery.clear_selection()
-        st.error(f"{window[-1].day} 截止的窗口材料缺失、身份冲突或核验失败，已停止展示。"
+        st.error(f"{window[-1].day} 截止的窗口或新增登记材料缺失、身份冲突或核验失败，已停止展示。"
                  "没有跳过样本，可在上方明确选择其他历史窗口。")
         with st.expander("维护详情"):
             st.text(type(exc).__name__)
             st.json([{"日期": x.day, "批次": x.batch, "外部锚点": x.anchor} for x in window])
         return
+    if group == latest:
+        st.session_state.tc_registration = samples
     if history_only:
         status = "仅历史回看 · 已重新核验原件"
     elif group != latest:
-        status = f"历史窗口 · 最新登记 {samples[-1].day}"
+        status = "历史窗口 · 新登记尚未确认" if changed else f"历史窗口 · 最新登记 {samples[-1].day}"
     elif changed and previous:
         status = "已更新 · 本地核验通过"
     else:

@@ -26,9 +26,13 @@ def manifest(path, entries):
 
 @pytest.fixture
 def catalog(tmp_path, monkeypatch):
+    return make_catalog(tmp_path, monkeypatch, DAYS)
+
+
+def make_catalog(tmp_path, monkeypatch, days):
     path = tmp_path / "observations.json"
     entries, samples = [], {}
-    for i, day in enumerate(DAYS):
+    for i, day in enumerate(days):
         batch = f"test-{i}"
         dst = tmp_path / batch
         dst.mkdir()
@@ -223,3 +227,106 @@ def test_changed_during_read_is_rejected(catalog, monkeypatch):
     monkeypatch.setattr(registry, "load_window", change)
     app = page()
     assert not app.exception and app.error and not app.text_input and "末两份可比" not in content(app)
+    assert "tc_registration" not in app.session_state
+
+
+@pytest.mark.parametrize("fault", ["short", "wrong", "missing", "corrupt"])
+def test_repair_ninth_registration_in_same_session(tmp_path, monkeypatch, fault):
+    days = tuple(f"2025-06-{n:02}" for n in range(1, 10))
+    path, entries, _ = make_catalog(tmp_path, monkeypatch, days)
+    for i, entry in enumerate(entries):
+        entry["series"] = f"分组{i // 3}"
+    manifest(path, entries[:8])
+    app = page()
+    assert days[7] in content(app)
+    confirmed = registry.read_registry(path)
+    damaged = deepcopy(entries)
+    body = tmp_path / "test-8" / "response.json"
+    intact = body.read_bytes()
+    if fault == "missing":
+        damaged[-1]["index_path"] = str(tmp_path / "missing.json")
+    elif fault == "corrupt":
+        body.write_bytes(b"broken")
+    else:
+        damaged[-1]["index_sha256"] = "0" * (63 if fault == "short" else 64)
+    manifest(path, damaged)
+    app.button[0].click().run()
+    assert app.error and not app.text_input and "末两份可比" not in content(app)
+    after_failure = app.session_state.tc_registration
+    body.write_bytes(intact)
+    manifest(path, entries)
+    app.button[0].click().run()
+    assert not app.error and days[8] in content(app) and "已更新" in content(app)
+    assert after_failure == confirmed
+    assert app.session_state.tc_registration == registry.read_registry(path)
+
+
+@pytest.mark.parametrize("change", ["remove", "rebind", "replace"])
+def test_confirmed_registration_is_immutable(catalog, change):
+    path, entries, _ = catalog
+    app = page()
+    confirmed = registry.read_registry(path)
+    if change == "remove":
+        entries.pop(0)
+    elif change == "rebind":
+        entries[0]["series"] = "替代"
+    else:
+        entries[0]["index_sha256"] = "a" * 64
+    manifest(path, entries)
+    app.button[0].click().run()
+    assert app.error and app.toggle and not app.selectbox and not app.exception
+    assert app.session_state.tc_registration == confirmed
+
+
+def test_failed_append_explicit_history_then_repair(catalog):
+    path, entries, _ = catalog
+    manifest(path, entries[:3])
+    app = page()
+    confirmed = registry.read_registry(path)
+    bad = deepcopy(entries)
+    bad[-1]["index_sha256"] = "0" * 64
+    manifest(path, bad)
+    app.button[0].click().run()
+    assert app.error and not app.text_input
+    old = next(x for x in app.selectbox[0].options if DAYS[0] in x and DAYS[2] in x)
+    app.selectbox[0].set_value(old.removeprefix("历史 · ")).run()
+    assert not app.error and "历史窗口" in content(app) and "最新登记 · 核验通过" not in content(app)
+    app.text_input[0].set_value("第0份").run()
+    assert app.session_state.tc_registration == confirmed and "第0份" in content(app)
+    manifest(path, entries)
+    app.button[0].click().run()
+    assert "已更新" in content(app) and DAYS[3] in content(app) and DAYS[0] not in content(app)
+    assert not app.text_input[0].value and "第0份" not in content(app)
+
+
+def test_manifest_race_preserves_confirmed_entries(catalog, monkeypatch):
+    path, entries, _ = catalog
+    manifest(path, entries[:3])
+    app = page()
+    previous = registry.read_registry(path)
+    original = registry.load_window
+
+    def change(window):
+        result = original(window)
+        manifest(path, entries[:3])
+        return result
+
+    manifest(path, entries)
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "load_window", change)
+        app.button[0].click().run()
+    assert app.error and not app.exception and app.session_state.tc_registration == previous
+    app.button[0].click().run()
+    assert not app.error and DAYS[2] in content(app) and DAYS[3] not in content(app)
+
+
+def test_unverified_entry_outside_latest_window_is_not_latched(catalog):
+    path, entries, _ = catalog
+    bad = deepcopy(entries)
+    bad[0]["index_sha256"] = "0" * 64
+    manifest(path, bad)
+    app = page()
+    assert app.error and not app.exception and "tc_registration" not in app.session_state
+    manifest(path, entries)
+    app.button[0].click().run()
+    assert not app.error and app.session_state.tc_registration == registry.read_registry(path)
