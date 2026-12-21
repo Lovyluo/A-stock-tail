@@ -88,6 +88,7 @@ def pick(st, report, scope, price_label):
     .st-key-discovery_controls [data-testid="stColumn"] {min-width:0!important;flex:1 1 0!important}}
     </style>""" + '<div class="td-stats">' + "".join(
         f'<div>{name}<strong>{value}<small> / {total if i == 0 else stats["末两份可比"]}</small></strong></div>'
+        if i == 0 or stats["末两份可比"] else f'<div>{name}<strong><small>无可比项</small></strong></div>'
         for i, (name, value) in enumerate(stats.items())) + "</div>")
     groups = sections(report)
     groups["全部标签"] = report.themes

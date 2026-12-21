@@ -4,8 +4,10 @@ from hashlib import sha256
 from html import escape
 import os
 import re
+import sqlite3
 
 from overnight_quant.data import theme_registry as registry
+from overnight_quant.data import theme_update
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.ui import frozen_close_research as prices
@@ -60,10 +62,13 @@ def _samples(st, report):
     rows = []
     for history, total in zip(report.histories, report.totals):
         received = datetime.fromisoformat(history["response_completed_at"]).strftime("%m/%d %H:%M:%S")
-        rows.append(f'<div><b>{history["request_target_date"]}</b>　{total} 个对象'
+        mark = "演练 · " if history.get("synthetic_test_only") else ""
+        rows.append(f'<div><b>{mark}{history["request_target_date"]}</b>　{total} 个对象'
                     f'<small>{history["received_records"]} 条 · {received} 取得</small></div>')
     st.html('<div class="tc-samples">' + "".join(rows) + '</div>')
-    st.caption("THS 历史样本 · 标记日与取得时间（北京）分列。覆盖未知，样本量可变，不能判断市场强弱。")
+    origin = "含隔离演练材料，不代表真实更新" if any(
+        h.get("synthetic_test_only") for h in report.histories) else "THS 历史样本"
+    st.caption(f"{origin} · 标记日与取得时间（北京）分列。覆盖未知，样本量可变，不能判断市场强弱。")
 
 
 def _overview(st, report, days):
@@ -297,12 +302,52 @@ def _latest_header(st):
     .st-key-tc_toolbar [data-testid="stColumn"]:last-child {flex:0 0 auto!important;width:auto!important}
     .tc-current {color:light-dark(#076957,#6ae0cb);font-size:14px;font-weight:600}
     .tc-current small {color:light-dark(#52616c,#c0cbd5);font-weight:400;font-size:13px}
+    .st-key-tc_update [data-testid="stHorizontalBlock"] {gap:6px}
+    .st-key-tc_update [data-testid="stButton"] button {width:100%}
     @media(max-width:640px){.tc-current small {display:block}}
     </style>""")
     title, action = st.container(key="tc_toolbar").columns([3, 1])
     title.html('<h1 style="font-size:1.6rem;padding:0;margin:0">题材发现</h1>')
-    return action.button("检查最新材料", icon=":material/refresh:",
+    return action.button("检查本地材料", icon=":material/refresh:",
                          help="仅核验本机已登记的封存样本，不联网。")
+
+
+def _update_action(st, updater, version):
+    error = st.session_state.pop("tc_update_error", None)
+    diagnostic = error
+    offer = theme_update.Offer("未配置单次许可，仅可查看本地历史。")
+    if updater:
+        try:
+            offer = updater.offer(version)
+            if offer.request and not updater.synthetic and st.get_option("server.address") != "127.0.0.1":
+                offer = theme_update.Offer("仅限本机专用实例，来源更新已关闭。", offer.day)
+        except Exception as exc:
+            offer = theme_update.Offer("许可或执行环境未通过核对，来源更新已关闭。")
+            diagnostic = type(exc).__name__
+    enabled = offer.request is not None
+    demo = updater and updater.synthetic
+    label = ("演练 · " if demo else "") + "更新题材数据" + (" · " + offer.day if offer.day else "")
+    token = sha256(repr((version.anchor if version else None, offer)).encode()).hexdigest()
+    with st.container(key="tc_update"):
+        button, note = st.columns([2, 3], vertical_alignment="center")
+        launch = button.button(label, icon=":material/cloud_download:", disabled=not enabled,
+                               type="primary" if enabled else "secondary", key="tc_launch:" + token)
+        note.caption(("隔离演练，非真实数据更新。 " if demo else "") + offer.text)
+    if error:
+        st.warning("更新失败 · 未确认新材料，不会自动重试。请核对后回看历史。")
+    if diagnostic:
+        with st.expander("更新维护详情"):
+            st.text(diagnostic)
+    recover = offer.recover and st.button("离线复核并恢复登记", icon=":material/restore:", key="tc_restore:" + token)
+    if (enabled and launch) or recover:
+        st.info("材料待核验 · 正在离线恢复登记" if recover else "更新中 · 正在取得、封存并核验指定日期材料")
+        try:
+            result = updater.recover(version) if recover else updater.start(version, offer.request)
+        except Exception as exc:
+            st.session_state.tc_update_error = type(exc).__name__
+        else:
+            st.session_state.tc_update_success = result.anchor
+        st.rerun()
 
 
 def _registered(st, path, discovery):
@@ -311,21 +356,41 @@ def _registered(st, path, discovery):
         st.title("题材变化观察")
     previous = st.session_state.get("tc_registration", ())
     history_only = False
+    updater = version = None
+    success = st.session_state.pop("tc_update_success", None)
     try:
-        samples = registry.read_registry(path)
+        updater = theme_update.configured(path)
+        version = updater.store.current() if updater else None
+        samples = version.samples if version else registry.read_registry(path)
         if not set(previous).issubset(samples):
             raise ValueError("registration_removed_or_replaced")
-    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error) as exc:
         st.error("本地登记清单未通过核对。请检查文件、日期、重复批次及原有登记。无法确认最新结果。")
         with st.expander("维护详情"):
             st.text(str(exc) if type(exc) is ValueError else type(exc).__name__)
         if refresh:
             st.session_state.pop("tc_review_only", None)
+        if not previous and updater:
+            try:
+                previous = updater.store.baseline()
+            except (ValueError, OSError, TypeError, KeyError, RecursionError):
+                return
         if not previous or not st.toggle("仅回看上次登记的历史窗口", key="tc_review_only"):
             theme_discovery.clear_selection()
             return
         samples = previous
         history_only = True
+    else:
+        if discovery:
+            _update_action(st, updater, version)
+        if version and version.pending:
+            st.warning(f"{version.pending.day} 更新尚未确认，不作为最新结果展示。")
+            if not st.toggle("回看已核验的历史窗口", key="tc_pending:" + version.anchor):
+                theme_discovery.clear_selection()
+                return
+            history_only = True
+    updated = bool(version and success == version.anchor and not history_only)
+    refresh = refresh or updated
 
     changed = samples != previous
     # Keep the window selector stable while inspecting a rejected candidate.
@@ -343,15 +408,17 @@ def _registered(st, path, discovery):
                          on_change=theme_discovery.clear_selection)
     window = choices[group]
     try:
-        report, histories = registry.load_window(window)
+        load = updater.window if updater else registry.load_window
+        report, histories = load(window)
         if changed and group == latest:
             # A first load or bulk append can include entries outside the latest window.
             for sample in samples:
                 if sample not in previous and sample not in window:
-                    registry.load_window((sample,))
-        if not history_only and registry.read_registry(path) != samples:
+                    load((sample,))
+        if not history_only and (updater.store.current() != version if updater else registry.read_registry(path) != samples):
             raise ValueError("registration_changed_during_read")
-    except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError, AttributeError, RecursionError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError, AttributeError, RecursionError,
+            sqlite3.Error) as exc:
         theme_discovery.clear_selection()
         st.error(f"{window[-1].day} 截止的窗口或新增登记材料缺失、身份冲突或核验失败，已停止展示。"
                  "没有跳过样本，可在上方明确选择其他历史窗口。")
@@ -363,6 +430,8 @@ def _registered(st, path, discovery):
         st.session_state.tc_registration = samples
     if history_only:
         status = "仅历史回看 · 已重新核验原件"
+    elif updated:
+        status = "更新成功 · 已核验并登记"
     elif group != latest:
         status = "历史窗口 · 新登记尚未确认" if changed else f"历史窗口 · 最新登记 {samples[-1].day}"
     elif changed and previous:
