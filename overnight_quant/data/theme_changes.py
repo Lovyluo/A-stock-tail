@@ -123,7 +123,7 @@ def load_group(selection, batches):
     """Read the entire explicit date/batch selection each time; never infer a shorter group."""
     if len(selection) not in (2, 3) or len(set(selection.values())) != len(selection):
         raise ValueError("invalid_sample_group")
-    histories, totals, by_day = [], [], []
+    histories = []
     for day, batch in sorted(selection.items()):
         if date.fromisoformat(day).isoformat() != day or batch not in batches:
             raise ValueError("sample_missing_or_date_invalid")
@@ -134,6 +134,15 @@ def load_group(selection, batches):
                 or not history["records"] or history["received_records"] < len(history["records"])
                 or history["unique_records"] != len(history["records"])):
             raise ValueError("sample_identity_or_date_invalid")
+        histories.append(history)
+    return _compare(histories)
+
+
+def _compare(histories):
+    """Pure arithmetic on the supplied rows, separate from real-evidence admission."""
+    totals, by_day = [], []
+    for history in histories:
+        day = history["request_target_date"]
         objects, rows = set(), defaultdict(list)
         for row in history["records"]:
             if row["row_date_raw"] != day or not row["tags"]:
@@ -141,7 +150,6 @@ def load_group(selection, batches):
             objects.add(member(row))
             for label in row["tags"]:
                 rows[label].append(row)
-        histories.append(history)
         totals.append(len(objects))
         by_day.append(rows)
 
