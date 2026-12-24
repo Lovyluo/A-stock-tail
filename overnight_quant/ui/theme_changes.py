@@ -1,5 +1,5 @@
 """Historical label observation on the existing dashboard."""
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from html import escape
 import os
@@ -8,6 +8,7 @@ import sqlite3
 
 from overnight_quant.data import theme_registry as registry
 from overnight_quant.data import theme_update
+from overnight_quant.data.market_calendar import CN_TZ
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.ui import frozen_close_research as prices
@@ -58,10 +59,29 @@ def _counts(theme):
     return " → ".join(str(len(group)) if group else "未见" for group in theme.members)
 
 
+def _received(history):
+    stamp = datetime.fromisoformat(history["response_completed_at"])
+    return stamp.astimezone(CN_TZ) if stamp.tzinfo else None
+
+
+def _freshness(histories, today):
+    days = [date.fromisoformat(h["request_target_date"]) for h in histories]
+    age = (today - days[-1]).days
+    lag = f"距今 {age} 个自然日" if age >= 0 else "标记日晚于今天，请核对本机日期"
+    received = _received(histories[-1])
+    acquired = f"{received:%Y-%m-%d %H:%M:%S} 取得（北京）" if received else "取得时区不明"
+    gaps = [(a + timedelta(days=1), b - timedelta(days=1))
+            for a, b in zip(days, days[1:]) if (b - a).days > 1]
+    missing = "、".join(f"{a:%m-%d}" if a == b else f"{a:%m-%d} 至 {b:%m-%d}" for a, b in gaps)
+    return (f"末份标记 {days[-1]} · {lag}", acquired,
+            f"{missing} 未纳入本窗口，不推定交易日连续。" if gaps else "")
+
+
 def _samples(st, report):
     rows = []
     for history, total in zip(report.histories, report.totals):
-        received = datetime.fromisoformat(history["response_completed_at"]).strftime("%m/%d %H:%M:%S")
+        stamp = _received(history)
+        received = stamp.strftime("%m/%d %H:%M:%S") if stamp else "时区不明"
         mark = "演练 · " if history.get("synthetic_test_only") else ""
         rows.append(f'<div><b>{mark}{history["request_target_date"]}</b>　{total} 个对象'
                     f'<small>{history["received_records"]} 条 · {received} 取得</small></div>')
@@ -300,11 +320,13 @@ def _latest_header(st):
     .st-key-tc_toolbar [data-testid="stHorizontalBlock"] {flex-wrap:nowrap;align-items:center;gap:6px}
     .st-key-tc_toolbar [data-testid="stColumn"] {min-width:0!important}
     .st-key-tc_toolbar [data-testid="stColumn"]:last-child {flex:0 0 auto!important;width:auto!important}
-    .tc-current {color:light-dark(#076957,#6ae0cb);font-size:14px;font-weight:600}
+    .tc-current {display:flex;align-items:baseline;gap:3px 16px;flex-wrap:wrap;
+                 color:light-dark(#076957,#6ae0cb);font-size:14px;font-weight:600}
+    .tc-current b {color:light-dark(#202f3b,#edf3f8);font-size:16px}
     .tc-current small {color:light-dark(#52616c,#c0cbd5);font-weight:400;font-size:13px}
     .st-key-tc_update [data-testid="stHorizontalBlock"] {gap:6px}
     .st-key-tc_update [data-testid="stButton"] button {width:100%}
-    @media(max-width:640px){.tc-current small {display:block}}
+    @media(max-width:640px){.tc-current {flex-direction:column}}
     </style>""")
     title, action = st.container(key="tc_toolbar").columns([3, 1])
     title.html('<h1 style="font-size:1.6rem;padding:0;margin:0">题材发现</h1>')
@@ -438,8 +460,10 @@ def _registered(st, path, discovery):
         status = "已更新 · 本地核验通过"
     else:
         status = "已检查 · 无新增材料" if refresh else "最新登记 · 核验通过"
-    acquired = datetime.fromisoformat(histories[-1]["response_completed_at"]).strftime("%Y-%m-%d %H:%M:%S")
-    st.html(f'<div class="tc-current">{status}<small>　末份标记 {window[-1].day} · {acquired} 取得（北京）</small></div>')
+    label, acquired, gap = _freshness(histories, datetime.now(CN_TZ).date())
+    st.html(f'<div class="tc-current"><b>{label}</b><small>{acquired}</small>{status}</div>')
+    if gap:
+        st.caption(gap)
     if report is None:
         st.info("本窗口仅有一份历史样本，缺少比较依据。以下只展示来源原文。")
         render_sample(st, histories[0], st.empty())

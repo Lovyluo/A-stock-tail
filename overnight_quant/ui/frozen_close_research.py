@@ -30,6 +30,9 @@ def _config(raw, *, quantum=False):
 
 
 def _chart(st, code, points, normalized, *, batch=research.BATCH_ID):
+    # Altair reads sys.modules directly. Wait for any concurrent first import
+    # before it looks up pandas.Timestamp while serializing the chart.
+    import pandas  # noqa: F401
     import altair as alt
 
     values = [{"date": row["date"][5:], "index": float(level), "close": row["close"],
