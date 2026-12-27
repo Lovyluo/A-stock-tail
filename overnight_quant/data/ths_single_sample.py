@@ -21,6 +21,7 @@ from overnight_quant.data.probe_worker_process import run_probe_worker_process
 
 VERSION = "ths_single_day_sample_v1"
 PERMISSION = "ths_single_day_permission_v1"
+PERSONAL = "ths_personal_confirmation_v2"
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / "overnight_quant/data/cache/ths-single-sample"
 CN = timezone(timedelta(hours=8))
@@ -81,21 +82,50 @@ def _load(path, limit=65536):
     return raw, json.loads(raw.decode("utf-8-sig", "strict"))
 
 
-def check_permission(path, anchor, *, target, head, output, batch, evaluated_at):
-    from overnight_quant.data.quote_observation_permit import (
-        LOCAL_PERMIT_SCHEMA, _check_approval_reference,
-    )
-    raw, auth = _load(path)
-    if digest(raw) != anchor:
-        raise ValueError("approval_external_sha_mismatch")
-    expected = {"schema": PERMISSION, "status": "USER_APPROVED", "contract_hash": CONTRACT,
+def permission_scope(target, head, output, batch):
+    return {"schema": PERMISSION, "status": "USER_APPROVED", "contract_hash": CONTRACT,
                 "target_date": target, "approved_sha": head, "batch_id": batch,
                 "output": str(output), "worktree": str(ROOT), "max_requests": 1,
                 "purpose": "PERSONAL_INTERNAL_SINGLE_DAY_STRUCTURE_SAMPLE",
                 "source_use_basis": "UNKNOWN", "known_use_constraint": "NO_KNOWN_PROHIBITION",
                 "user_approved": True, "acknowledges_unknown_basis": True,
                 "non_public": True, "single_use": True, "no_access_control_bypass": True}
-    if (not isinstance(auth, dict) or set(auth) != set(expected) | {"window_start", "window_end", "approval_reference"}
+
+def _personal_claim(path, anchor, auth, start, end):
+    # Only the explicitly launched child tree receives the ephemeral proof.
+    import sqlite3
+    from contextlib import closing
+
+    proof = os.environ.get("THS_CONFIRM_PROOF", "")
+    root = Path(os.environ["THS_UPDATE_STORE"])
+    if (not root.is_absolute() or root.is_relative_to(ROOT) or os.environ.get("THS_UPDATE_ENABLED") != "0"
+            or Path(path) != root / "versions" / (auth["batch_id"] + ".consent.json")
+            or not re.fullmatch("[0-9a-f]{64}", proof) or digest(proof.encode()) != auth["proof_sha256"]
+            or end - start > timedelta(seconds=120)
+            or not re.fullmatch("[0-9a-f]{64}", auth["parent"])
+            or auth["date_basis"] not in ("local_calendar", "user_checked")):
+        raise ValueError("personal_confirmation_invalid")
+    with closing(sqlite3.connect((root / "anchors.sqlite").as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        claim = db.execute("SELECT day,batch,series,head,approval FROM updates "
+                           "WHERE parent=? AND seal IS NULL AND published IS NULL", (auth["parent"],)).fetchall()
+        if claim != [(auth["target_date"], auth["batch_id"], auth["series"], auth["approved_sha"], anchor)]:
+            raise ValueError("personal_claim_mismatch")
+
+
+def check_permission(path, anchor, *, target, head, output, batch, evaluated_at, synthetic=False):
+    raw, auth = _load(path)
+    if digest(raw) != anchor:
+        raise ValueError("approval_external_sha_mismatch")
+    expected = permission_scope(target, head, output, batch)
+    personal = isinstance(auth, dict) and auth.get("schema") == PERSONAL
+    extra = {"approval_reference"}
+    if personal:
+        expected.update(schema=PERSONAL, synthetic_test_only=synthetic, acknowledges_plain_http=True,
+                        status="TEST_ONLY" if synthetic else "USER_APPROVED", user_approved=not synthetic)
+        extra = {"parent", "series", "proof_sha256", "date_basis"}
+    elif synthetic or os.environ.get("THS_CONFIRM_PROOF"):
+        raise ValueError("personal_confirmation_required")
+    if (not isinstance(auth, dict) or set(auth) != set(expected) | {"window_start", "window_end"} | extra
             or any(auth.get(k) != v or (isinstance(v, bool) and type(auth.get(k)) is not bool)
                    or (isinstance(v, int) and not isinstance(v, bool) and type(auth.get(k)) is not int)
                    for k, v in expected.items())):
@@ -105,9 +135,13 @@ def check_permission(path, anchor, *, target, head, output, batch, evaluated_at)
         raise ValueError("permission_window_expired_or_invalid")
     if date.fromisoformat(target) >= start.date():
         raise ValueError("target_must_precede_execution_date")
-    _check_approval_reference(LOCAL_PERMIT_SCHEMA, auth["approval_reference"], head)
-    if stamp(auth["approval_reference"]["operator_check"]["checked_at"]) > evaluated_at:
-        raise ValueError("approval_check_in_future")
+    if personal:
+        _personal_claim(path, anchor, auth, start, end)
+    else:
+        from overnight_quant.data.quote_observation_permit import LOCAL_PERMIT_SCHEMA, _check_approval_reference
+        _check_approval_reference(LOCAL_PERMIT_SCHEMA, auth["approval_reference"], head)
+        if stamp(auth["approval_reference"]["operator_check"]["checked_at"]) > evaluated_at:
+            raise ValueError("approval_check_in_future")
     return {k: auth[k] for k in ("schema", "source_use_basis", "purpose", "window_start", "window_end")}
 
 
@@ -185,6 +219,10 @@ def request_sample(task):
                 or not output.is_relative_to(STATE.resolve())
                 or (STATE / "active.lock").read_text(encoding="utf-8") != str(output)):
             raise ValueError("worker_intent_binding_invalid")
+    elif task.get("approval"):
+        check_permission(task["approval"], task["approval_sha"], target=task["target_date"],
+                         head=task["approved_sha"], output=output, batch=task["batch_id"],
+                         evaluated_at=datetime.now(CN), synthetic=True)
     started = time.perf_counter()
     deadline = min(task["work_deadline"], started + PLAN["io_seconds"])
     stage = "before_dispatch"
@@ -330,6 +368,9 @@ def capture(*, target=None, head=None, output=None, batch=None, fixture=None,
         else:
             fixture = str(Path(fixture).resolve(strict=True))
             permission = {"status": "TEST_ONLY", "source_use_basis": "UNKNOWN"}
+            if approval:
+                permission.update(check_permission(approval, approval_sha, target=target, head=head,
+                                  output=directory, batch=batch, evaluated_at=datetime.now(CN), synthetic=True))
         state.mkdir(parents=True, exist_ok=True)
         if (state / "cleanup-incomplete.json").exists():
             raise ValueError("persistent_cleanup_block")

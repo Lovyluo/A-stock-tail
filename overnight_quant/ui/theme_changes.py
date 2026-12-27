@@ -334,7 +334,92 @@ def _latest_header(st):
                          help="仅核验本机已登记的封存样本，不联网。")
 
 
-def _update_action(st, updater, version):
+def _personal_action(st, updater, version, success, refresh):
+    personal = updater.personal
+    latest = version.samples[-1].day
+    review = st.session_state.get("tc_review")
+    error = st.session_state.pop("tc_update_error", None)
+    if error:
+        st.warning("更新失败 · 执行前核对未通过，原有历史仍可查看。本次不会自动重试。")
+        with st.expander("更新维护详情"):
+            st.text(error)
+    now = datetime.now(CN_TZ)
+    try:
+        # Streamlit hides loopback peer addresses. Require the launcher's exact origin instead.
+        host = f"127.0.0.1:{st.get_option('server.port')}"
+        if (st.get_option("server.address") != "127.0.0.1" or st.context.headers.get("Host") != host
+                or st.context.headers.get("Origin") != "http://" + host or st.context.is_embedded
+                or not st.get_option("server.enableCORS") or not st.get_option("server.enableXsrfProtection")):
+            raise ValueError("protected_loopback_required")
+        dates = personal.choices(version, now)
+        if review and (refresh or not personal.valid(review, version, now)):
+            st.session_state.pop("tc_review", None)
+            review = None
+            st.caption("上次确认已失效，请重新核对。")
+    except Exception as exc:
+        st.session_state.pop("tc_review", None)
+        st.warning("本机环境或日历核验未通过，更新已关闭。仍可查看历史。")
+        with st.expander("更新维护详情"):
+            st.text(type(exc).__name__)
+        return
+
+    auto = dates.automatic
+    if updater.synthetic:
+        st.info("隔离演练 · 新增日期与响应仅供测试，不代表真实交易日或市场数据。")
+    if not review:
+        with st.container(key="tc_update"):
+            button, note = st.columns([2, 3], vertical_alignment="center")
+            label = "更新题材数据" + (f" · {auto}" if auto and not dates.current else "")
+            if button.button(label, icon=":material/cloud_download:", disabled=dates.current,
+                             type="secondary" if dates.current else "primary", key="tc_open:" + version.anchor):
+                st.session_state.tc_review = personal.review(version, now)
+                st.rerun()
+            if dates.current:
+                message = f"本地日历最近完成日 {auto}，已覆盖" if auto else "已覆盖至昨日，不能采集当日"
+            elif auto:
+                message = f"最近可更新 {auto} · 依据本地交易日历"
+            else:
+                coverage = f"日历仅至 {dates.coverage}" if dates.coverage else "日历依据不足"
+                message = coverage + "，请自行核对已完成交易日"
+            note.caption(f"最新登记 {latest}" + ("" if success else f" · {message}"))
+        return
+
+    with st.container(border=True):
+        target = auto or st.date_input("选择已自行核对的交易日（不含今日）", value=None,
+                                      min_value=dates.latest + timedelta(days=1),
+                                      max_value=dates.today - timedelta(days=1),
+                                      key="tc_day:" + review.nonce, format="YYYY-MM-DD")
+        valid = dates.accepts(target)
+        if valid:
+            st.markdown(f"即将更新 **{target}** 的题材数据，仅请求一次，取得后保存在本机。")
+            if (target - dates.latest).days > 1:
+                st.caption(f"距最新登记间隔 {(target - dates.latest).days} 个自然日，不补采中间日期。")
+        elif target:
+            st.warning("日期不可用，请检查本地日历或已有登记。")
+        basis = "日期依据本地交易日历。" if auto else "确认即表示本人已核对该日为已完成交易日。"
+        st.caption(basis + "仅限本人内部研究，不公开传播。上游用途依据未知，个人确认不代表上游授权。"
+                   "明文 HTTP 无 TLS 来源认证；如有禁止或需登录，请取消。失败不重试。")
+        cancel, confirm = st.columns(2)
+        if cancel.button("取消", key="tc_cancel:" + review.nonce):
+            st.session_state.pop("tc_review")
+            st.rerun()
+        if confirm.button("确认更新", type="primary", disabled=not valid,
+                          key=f"tc_confirm:{review.nonce}:{target}") and valid:
+            st.session_state.pop("tc_review")
+            with st.spinner("更新中 · 正在封存、核验并登记"):
+                try:
+                    result = personal.confirm(review, version, target)
+                except Exception as exc:
+                    st.session_state.tc_update_error = type(exc).__name__
+                else:
+                    st.session_state.tc_update_success = result.anchor
+            st.rerun()
+
+
+def _update_action(st, updater, version, success=False, refresh=False):
+    if updater and updater.personal and not version.pending:
+        return _personal_action(st, updater, version, success, refresh)
+    st.session_state.pop("tc_review", None)
     error = st.session_state.pop("tc_update_error", None)
     diagnostic = error
     offer = theme_update.Offer("未配置单次许可，仅可查看本地历史。")
@@ -354,9 +439,11 @@ def _update_action(st, updater, version):
         button, note = st.columns([2, 3], vertical_alignment="center")
         launch = button.button(label, icon=":material/cloud_download:", disabled=not enabled,
                                type="primary" if enabled else "secondary", key="tc_launch:" + token)
-        note.caption(("隔离演练，非真实数据更新。 " if demo else "") + offer.text)
+        if not success:
+            note.caption(("隔离演练，非真实数据更新。 " if demo else "") + offer.text)
     if error:
-        st.warning("更新失败 · 未确认新材料，不会自动重试。请核对后回看历史。")
+        reason = "已封存，离线复核或登记未完成" if offer.recover else "执行或回收结果未确认"
+        st.warning(f"更新失败 · {reason}，不会自动重试。可回看已核验的历史。")
     if diagnostic:
         with st.expander("更新维护详情"):
             st.text(diagnostic)
@@ -404,7 +491,7 @@ def _registered(st, path, discovery):
         history_only = True
     else:
         if discovery:
-            _update_action(st, updater, version)
+            _update_action(st, updater, version, bool(version and success == version.anchor), refresh)
         if version and version.pending:
             st.warning(f"{version.pending.day} 更新尚未确认，不作为最新结果展示。")
             if not st.toggle("回看已核验的历史窗口", key="tc_pending:" + version.anchor):
@@ -425,8 +512,12 @@ def _registered(st, path, discovery):
     choices = registry.windows(samples)
     latest = None if history_only else next(iter(choices))
     window_key = f"tc_recent_group:{st.session_state.tc_revision}:{history_only}"
+    def display_window(key):
+        span = key.rsplit(" · ", 1)[0] if updater and updater.personal else key
+        return ("最近 · " if key == latest else "历史 · ") + span
+
     group = st.selectbox("观察窗口", list(choices), key=window_key, label_visibility="collapsed",
-                         format_func=lambda k: ("最近 · " if k == latest else "历史 · ") + k,
+                         format_func=display_window,
                          on_change=theme_discovery.clear_selection)
     window = choices[group]
     try:
