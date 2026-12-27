@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import json
+import math
 import os
 import secrets
 import sys
@@ -28,7 +29,14 @@ class Dates:
 
     @property
     def current(self):
-        return self.latest >= (self.automatic or self.today - DAY)
+        if self.latest >= self.today - DAY:
+            return True
+        last_open = self.automatic
+        if last_open is not None:
+            return self.latest >= last_open
+        # A suffix of closed days alone cannot rule out an earlier, uncovered session.
+        return bool(self.sessions and self.sessions[0][0] <= self.latest + DAY
+                    and self.coverage >= self.today - DAY)
 
     def accepts(self, target):
         return (type(target) is date and self.latest < target < self.today
@@ -36,17 +44,32 @@ class Dates:
                 and dict(self.sessions).get(target) != "0")
 
 
-def dates(latest, today, calendar):
+def dates(latest, today, calendar, *, synthetic=False):
     """Use a pinned local calendar only; weekends and date gaps imply nothing."""
     latest = date.fromisoformat(latest)
     if calendar is None:
         return Dates(latest, today, (), None)
     path, anchor = calendar
     doc = json.loads(_read(_local_path(path), anchor, 1048576), object_pairs_hook=update.registry._unique)
+    require(isinstance(doc, dict) and type(synthetic) is bool
+            and doc.get("synthetic_test_only", False) is synthetic, "calendar_mode_mismatch")
+    keys = {"parameters", "fields", "error_code", "rows"}
+    if not synthetic:
+        keys.update(("at", "clock", "error_msg", "representation"))
+        require(doc.get("representation") == "SDK_RETURNED_UNMODIFIED"
+                and doc.get("error_msg") == "success" and isinstance(doc.get("at"), str)
+                and type(doc.get("clock")) in (int, float) and math.isfinite(doc["clock"]),
+                "calendar_source_mismatch")
+        ths.stamp(doc["at"])
+    require(set(doc) - {"synthetic_test_only"} == keys
+            and isinstance(doc["parameters"], dict)
+            and set(doc["parameters"]) == {"start_date", "end_date"}
+            and all(isinstance(d, str) for d in doc["parameters"].values()), "invalid_calendar_identity")
     rows = doc["rows"]
     first = date.fromisoformat(doc["parameters"]["start_date"])
     end = date.fromisoformat(doc["parameters"]["end_date"])
     require(doc["error_code"] == "0" and doc["fields"] == ["calendar_date", "is_trading_day"]
+            and doc["parameters"] == {"start_date": first.isoformat(), "end_date": end.isoformat()}
             and isinstance(rows, list) and rows and len(rows) == (end - first).days + 1
             and all(isinstance(row, list) and len(row) == 2 and row[0] == (first + i * DAY).isoformat()
                     and row[1] in ("0", "1") for i, row in enumerate(rows)), "invalid_calendar")
@@ -71,7 +94,7 @@ class Personal:
 
     def choices(self, version, now):
         require(not version.pending and len(version.samples) < 256, "registration_unavailable")
-        return dates(version.samples[-1].day, now.date(), self.calendar)
+        return dates(version.samples[-1].day, now.date(), self.calendar, synthetic=self.service.synthetic)
 
     def review(self, version, now):
         choices = self.choices(version, now)

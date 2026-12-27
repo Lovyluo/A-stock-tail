@@ -375,11 +375,12 @@ def _personal_action(st, updater, version, success, refresh):
                 st.session_state.tc_review = personal.review(version, now)
                 st.rerun()
             if dates.current:
-                message = f"本地日历最近完成日 {auto}，已覆盖" if auto else "已覆盖至昨日，不能采集当日"
+                message = "暂无新的已完成交易日，无需更新"
             elif auto:
                 message = f"最近可更新 {auto} · 依据本地交易日历"
             else:
-                coverage = f"日历仅至 {dates.coverage}" if dates.coverage else "日历依据不足"
+                coverage = (f"日历仅至 {dates.coverage}" if dates.coverage and dates.coverage < dates.today - timedelta(days=1)
+                            else "日历依据不足")
                 message = coverage + "，请自行核对已完成交易日"
             note.caption(f"最新登记 {latest}" + ("" if success else f" · {message}"))
         return
