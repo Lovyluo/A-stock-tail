@@ -15,6 +15,7 @@ from overnight_quant.data.ths_history_clues import _read
 STORE = "THS_UPDATE_STORE"
 BASE_SHA = "THS_OBSERVATION_BASE_SHA256"
 LAUNCHER = ths.ROOT / "overnight_quant/scripts/run_ths_single_sample_manual.ps1"
+_personal = None
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,24 @@ class Offer:
 def configured(path):
     if STORE not in os.environ:
         return None
+    if _personal is not None:
+        store = _personal.store
+        require(store.directory == _local_path(os.environ[STORE], directory=True)
+                and store.base == _local_path(path) and store.anchor == os.environ[BASE_SHA]
+                and os.environ.get("THS_UPDATE_ENABLED") == "0", "personal_context_changed")
+        return _personal
     return Update(Store(path, os.environ[BASE_SHA], os.environ[STORE]))
+
+
+def bind_personal(service, head, calendar=None):
+    """Opt in once from the loopback launcher, never via a persistent network flag."""
+    global _personal
+    from overnight_quant.data.theme_personal import Personal
+    require(_personal is None and _git("rev-parse", "HEAD") == head
+            and not _git("status", "--porcelain") and os.environ.get("THS_UPDATE_ENABLED") == "0"
+            and not os.environ.get("THS_UPDATE_PERMISSION"), "invalid_personal_launch")
+    service.personal = Personal(service, head, calendar)
+    _personal = service
 
 
 def _git(*args):
@@ -98,6 +116,7 @@ print('verified')
 
 
 class Update:
+    personal = None
     synthetic = False
     state = ths.STATE
 
@@ -157,6 +176,9 @@ class Update:
 
     def start(self, version, req):
         require(req and self.offer(version).request == req, "offer_changed")
+        return self._dispatch(version, req, self._arguments(req))
+
+    def _dispatch(self, version, req, arguments, env=None):
         latest = next(iter(registry.windows(version.samples).values()))
         self.window(latest)
         for sample in version.samples:
@@ -165,11 +187,18 @@ class Update:
         output = self.state / req.batch
         args = [str(_shell()), "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(LAUNCHER),
                 "-TargetDate", req.day, "-ApprovedSha", req.head, "-BatchId", req.batch,
-                "-Output", str(output), "-PythonPath", sys.executable, *self._arguments(req)]
+                "-Output", str(output), "-PythonPath", sys.executable, *arguments]
         require(("-Execute" in args) is not self.synthetic, "wrong_launch_mode")
+        if env is not None:
+            require(self.personal is not None and self.store.current() == version, "registration_changed")
+            doc = json.loads(_read(_local_path(self.store.files / (req.batch + ".consent.json")),
+                                    req.approval, 65536))
+            require(ths.stamp(doc["window_start"]) <= datetime.now(ths.CN) < ths.stamp(doc["window_end"]),
+                    "confirmation_expired")
         self.store.claim(version, req)
         # The versioned launcher owns the entire timed process tree. Never restart or kill it on a UI rerun.
-        run = subprocess.run(args, cwd=ths.ROOT, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        run = subprocess.run(args, cwd=ths.ROOT, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                             env=env)
         returned = self.store.files / (version.anchor + ".returned.json")
         returned_sha = immutable(returned, run.stdout)
         require(run.returncode == 0, "launcher_failed")

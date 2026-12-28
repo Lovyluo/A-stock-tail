@@ -37,7 +37,8 @@ class Demo(update.Update):
         return ["-Fixture", str(self.source), "-TestState", str(self.state)]
 
     def window(self, samples):
-        if samples[-1].batch != "test-only-" + self.day:
+        prefix = "test-only-" + self.day
+        if samples[-1].batch != prefix and not samples[-1].batch.startswith(prefix + "-"):
             return super().window(samples)
         item = samples[-1]
         index = json.loads(_read(item.path, item.anchor, 262144))
