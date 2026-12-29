@@ -1,6 +1,10 @@
 """Browse exact historical labels, independently of any linked price evidence."""
+from collections import Counter
 from html import escape
 import re
+
+from overnight_quant.data import theme_strength as strength
+from overnight_quant.data.theme_strength import names, percent
 
 
 def sections(report):
@@ -43,11 +47,11 @@ def _people(keys):
 def snapshot(theme):
     groups = theme.members
     counts = " → ".join(str(len(g)) if g else "未见" for g in groups)
-    shares = " → ".join(f"{float(x * 100):.2f}%" if x is not None else "未见" for x in theme.shares)
+    shares = " → ".join(percent(x) if x is not None else "未见" for x in theme.shares)
     last = theme.changes[-1]
     if last:
         text = last.movement + ("，成员有更替" if last.turnover else "")
-        delta = f"{float(last.share_delta * 100):+.2f} 个百分点"
+        delta = percent(last.share_delta, delta=True)
     else:
         text = "末份未见" if not groups[-1] else "间隔后再现" if theme.first_seen == 0 else "本组首次见"
         delta = "缺少可比值"
@@ -63,6 +67,148 @@ def snapshot(theme):
         members.append("末份没有该标签，不能推断成员退出。")
     return (f'<div class="td-row"><b>{counts}</b>　{text} · {delta}<br>'
             f'占比　{shares}<br>{"　".join(members)}</div>')
+
+
+_STRENGTH_STYLE = """
+<style>
+.ts-title {font-size:17px;font-weight:650;line-height:1.5}
+.ts-title small {font-size:13px;font-weight:400;opacity:.8}
+.ts-line,.ts-focus,.ts-metrics {overflow-wrap:anywhere;font-variant-numeric:tabular-nums;
+    font-size:14px;line-height:1.65}
+.ts-line {border-bottom:1px solid #87999240;padding:0 0 8px}
+.ts-focus {border-left:3px solid var(--accent);padding:0 10px}
+.ts-line b,.ts-focus b {color:var(--accent)}
+.ts-metrics {display:flex;gap:4px 20px;flex-wrap:wrap}
+.st-key-strength_home {--accent:light-dark(#08736b,#70deca)}
+.st-key-strength_caution,.ts-focus.caution {--accent:light-dark(#98431d,#ffb78c)}
+.st-key-strength_home [data-testid="stVerticalBlock"] {gap:5px}
+.st-key-strength_home [data-testid="stButton"] button {height:auto;min-height:28px;
+    padding:2px 0;text-align:left;justify-content:flex-start;overflow-wrap:anywhere}
+.st-key-strength_home [data-testid="stButton"] button p {font-weight:600}
+.st-key-strength_home [data-testid="stButton"] button:hover {text-decoration:underline}
+.st-key-strength_home [data-testid="stHorizontalBlock"] {gap:18px}
+@media(max-width:640px){
+ .st-key-strength_home [data-testid="stHorizontalBlock"] {gap:10px}
+ .ts-line,.ts-focus {font-size:13px}
+}
+</style>
+"""
+
+
+def _link(st, item, open_theme, key):
+    literal = re.sub(r"([\\\x60*_{}\[\]()<>$!~|])", r"\\\1", item.label)
+    st.button(literal, key=f"strength:{key}:{item.label}", on_click=open_theme,
+              args=(item.label,), type="tertiary", icon=":material/arrow_forward:")
+
+
+def _line(item):
+    change = item.last
+    counts = " → ".join(str(len(g)) if g else "未见" for g in item.theme.members)
+    text = f"{counts} 个 · {percent(item.share)}"
+    if change:
+        text += f" · {percent(item.share_delta, delta=True)}"
+    return text
+
+
+def _board(st, title, items, scope, open_theme, *, expansion=False, ranked=True):
+    st.html(f'<div class="ts-title">{title} <small>共 {len(items)} 项</small></div>')
+    if not items:
+        st.caption("本窗口无符合项")
+        return
+    key = f"{scope}:{title}"
+    show_all = len(items) > 5 and st.toggle("查看全部", key="all:" + key)
+    ties = Counter(x.share_delta if expansion else x.breadth for x in items)
+    for x in items if show_all else items[:5]:
+        _link(st, x, open_theme, key)
+        tie = ranked and ties[x.share_delta if expansion else x.breadth] > 1
+        note = " · 并列" if tie else ""
+        if ranked:
+            metric = percent(x.share_delta, delta=True) if expansion else f"{x.breadth} 个"
+            detail = (f"{x.breadth} 个 · 留存 {percent(x.retention)}" if expansion else
+                      f"{percent(x.share)} · {x.theme.frequency} 份出现")
+        else:
+            metric = x.theme.last_movement
+            detail = _line(x)
+        st.html(f'<div class="ts-line"><b>{metric}{note}</b>　{detail}</div>')
+
+
+def highlights(st, findings, scope, open_theme, *, single=False):
+    st.html(_STRENGTH_STYLE)
+    with st.container(key="strength_home"):
+        if single:
+            _board(st, "题材广度榜", findings.breadth, scope, open_theme)
+            return
+        st.html('<div class="ts-title">本期重点发现 <small>样本内题材关注强度</small></div>')
+        found = False
+        for title, group in (("扩大且延续", findings.expansion), ("多成员新见", findings.new),
+                             ("收缩与分歧", findings.caution)):
+            if not group:
+                continue
+            item = group[0]
+            found = True
+            left, right = st.columns([1, 4], vertical_alignment="center")
+            _link(left, item, open_theme, scope + ":focus")
+            change = item.last
+            people = ("延续：" + names(change.kept) if change and change.kept else
+                      "末份：" + names(item.theme.members[-1]))
+            tone = "caution" if group is findings.caution else ""
+            right.html(f'<div class="ts-focus {tone}"><b>{title}</b>　{_line(item)}'
+                       f'　<span style="display:inline-block">{escape(people)}</span></div>')
+        if not found:
+            st.caption("本期没有扩大且延续、多成员新见、收缩或方向冲突的题材。")
+        st.caption("扩张看占比增量，广度和新见看末份对象数。主指标相同标并列；同一对象可关联多题材，不是独立确认。")
+        a, b, c = st.columns(3)
+        with a:
+            _board(st, "扩张延续榜", findings.expansion, scope, open_theme, expansion=True)
+        with b:
+            _board(st, "题材广度榜", findings.breadth, scope, open_theme)
+        with c:
+            _board(st, "新见题材榜", findings.new, scope, open_theme)
+        with st.container(key="strength_caution"):
+            _board(st, "收缩与分歧", findings.caution, scope, open_theme, ranked=False)
+
+
+def evidence(st, item, findings):
+    st.html(_STRENGTH_STYLE)
+    tags = [f for f in item.features if f != "证据不足"]
+    st.html(f'<div class="ts-title">{escape(item.label)} <small>{" · ".join(tags)}</small></div>'
+            f'<div class="tc-fact">{escape(strength.explain(item))}</div>')
+    n = len(item.theme.members)
+    if n > 1:
+        union = len(frozenset.union(*item.theme.members))
+        st.html('<div class="ts-metrics">'
+                f'<span>留存 {percent(item.retention)}</span><span>新增 {percent(item.added_ratio)}</span>'
+                f'<span>出现 {item.theme.frequency}/{n} · {percent(item.frequency)}</span>'
+                f'<span>贯穿 {len(item.through)}/{union} · {percent(item.through_ratio)}</span></div>')
+    overlap = findings.overlaps(item)
+    if overlap:
+        identical = sum(score == 1 for _, _, score in overlap)
+        with st.expander(f"末份与 {len(overlap)} 个其他标签共用成员 · {identical} 个集合完全相同"):
+            st.caption("同一对象多次归因不是独立确认。Jaccard 为共同成员数除以两题材成员并集数，不合并标签。")
+            for label, shared, score in overlap:
+                note = " · 成员完全相同" if score == 1 else ""
+                st.html(f'<div class="tc-line"><b>{escape(label)}</b>　共同 {len(shared)} 个 · '
+                        f'Jaccard {percent(score)}{note}　{_people(shared)}</div>')
+    elif item.breadth:
+        st.caption("末份未发现与其他标签共用的成员。")
+
+
+def single_sample(st, history):
+    findings = strength.single(history)
+    scope = history["index_sha256"]
+
+    def select(label):
+        st.session_state.discovery_detail = scope, label
+
+    saved, label = st.session_state.get("discovery_detail", (None, None))
+    if saved == scope and label in findings.items:
+        st.button("返回题材列表", on_click=clear_selection)
+        item = findings.items[label]
+        evidence(st, item, findings)
+        for row in item.theme.records[0]:
+            st.text(f'{row["name_raw"]} {row["code_raw"]} · 行 {row["source_row"]}：{row["reason_raw"]}')
+    else:
+        highlights(st, findings, scope, select, single=True)
 
 
 def clear_selection():
@@ -90,7 +236,10 @@ def pick(st, report, scope, price_label):
         f'<div>{name}<strong>{value}<small> / {total if i == 0 else stats["末两份可比"]}</small></strong></div>'
         if i == 0 or stats["末两份可比"] else f'<div>{name}<strong><small>无可比项</small></strong></div>'
         for i, (name, value) in enumerate(stats.items())) + "</div>")
+    findings = strength.analyze(report)
     groups = sections(report)
+    for feature in ("多成员首次出现", "间隔后再现", "扩大但成员更替", "证据不足"):
+        groups[feature] = [x.theme for x in findings.items.values() if feature in x.features]
     groups["全部标签"] = report.themes
     left, right = st.container(key="discovery_controls").columns(2)
     category = left.selectbox("观察分类", ["发现概览", *groups], key="discovery_filter:" + scope,
@@ -110,34 +259,26 @@ def pick(st, report, scope, price_label):
     saved, current = st.session_state.get("discovery_detail", (None, None))
     if context == saved and current in matches:
         st.button("返回题材列表", icon=":material/arrow_back:", on_click=clear_selection)
+        evidence(st, findings.items[current], findings)
         return matches[current]
-    if len(matches) == 1:
-        return next(iter(matches.values()))
+    if len(matches) == 1 and (query or category != "发现概览"):
+        item = findings.items[next(iter(matches))]
+        evidence(st, item, findings)
+        return item.theme
 
     if price_label in matches:
         st.button(f"{price_label} · 查看组内价格比较", icon=":material/show_chart:",
                   on_click=open_theme, args=(price_label,), key="td_prices:" + scope)
-    st.caption("按原文字序，分类可重叠。变化看末两份，新见仅指本组。")
-    items = []
     if category == "发现概览" and not query:
-        for name, themes in groups.items():
-            if name != "全部标签":
-                heading = f"{name} · {len(themes)}" + ("　首条" if len(themes) > 1 else "")
-                items.append((heading, themes[0] if themes else None))
-    else:
-        pages = (len(matches) + 5) // 6
-        page = st.number_input(f"{len(matches)} 个标签 · 共 {pages} 页", 1, pages,
-                               key=f"td_page:{context}", on_change=clear_selection) if pages > 1 else 1
-        items = [("", t) for t in list(matches.values())[6 * (page-1):6 * page]]
+        highlights(st, findings, scope, open_theme)
+        return None
+    st.caption("按原文字序，分类可重叠。变化看末两份，新见仅指本组。")
+    pages = (len(matches) + 5) // 6
+    page = st.number_input(f"{len(matches)} 个标签 · 共 {pages} 页", 1, pages,
+                           key=f"td_page:{context}", on_change=clear_selection) if pages > 1 else 1
+    items = list(matches.values())[6 * (page-1):6 * page]
     for index in range(0, len(items), 2):
-        for col, (heading, theme) in zip(st.columns(2), items[index:index+2]):
-            if heading:
-                col.markdown(f"**{heading}**")
-            if theme is None:
-                col.caption("本组暂无此类题材")
-                continue
-            label = re.sub(r"([\\\x60*_{}\[\]()<>$!~|])", r"\\\1", theme.label)
-            col.button(label, key=f"td:{context}:{heading}:{theme.label}", on_click=open_theme,
-                       args=(theme.label,), icon=":material/arrow_forward:", width="stretch")
+        for col, theme in zip(st.columns(2), items[index:index+2]):
+            _link(col, findings.items[theme.label], open_theme, str(context))
             col.html(snapshot(theme))
     return None
