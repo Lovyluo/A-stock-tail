@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
-from overnight_quant.data import baostock_close_sample as sealed
+from overnight_quant.data import baostock_close_sample as sealed, private_history
 
 BATCH_ID = "live-five-close-20261208-1150"
 CONFIRMATION_SHA = "ca8145e41a07ac4c96ec339afeb809ce4c5746258c61e482f3607908684c9f5a"
@@ -66,13 +66,22 @@ def close_path(dates, raw_closes):
     }
 
 
+def _verify(path, anchor, archive):
+    if archive is None:
+        return sealed.verify(path, anchor)
+    return sealed.verify(path, anchor, archive=archive)
+
+
 def load_study(capture_dir, analysis_path, pool_path):
     """Verify independently anchored original, arithmetic and attribution inputs."""
-    capture = sealed._local_path(capture_dir, directory=True)
-    replay = sealed.verify(str(capture), CONFIRMATION_SHA)
+    archive = private_history.current()
+    local = archive.path if archive else sealed._local_path
+    read = archive.json if archive else sealed._read
+    capture = local(capture_dir, directory=True)
+    replay = _verify(str(capture), CONFIRMATION_SHA, archive)
     dates = replay["trading_dates"]
-    analysis = sealed._read(analysis_path, ANALYSIS_SHA)
-    pool = sealed._read(pool_path, sealed.POOL_SHA, limit=16_000_000)
+    analysis = read(analysis_path, ANALYSIS_SHA)
+    pool = read(pool_path, sealed.POOL_SHA, limit=16_000_000)
     if (replay["scope"] != "LIMITED_LIVE" or replay["status"] != "COMPLETE"
             or len(dates) != 21 or dates[0] != "2026-11-09" or dates[-1] != "2026-12-07"
             or analysis["confirmation_sha256"] != CONFIRMATION_SHA
@@ -85,8 +94,8 @@ def load_study(capture_dir, analysis_path, pool_path):
         raise ValueError("frozen_attribution_batches_mismatch")
     objects = {(obj["source_combination"]["market"], obj["source_combination"]["code"],
                 obj["source_combination"]["name"]): obj for obj in pool["objects"]}
-    confirmation = sealed._read(str(capture / "confirmation.json"), CONFIRMATION_SHA)
-    report = sealed._read(str(capture / "report.json"), confirmation["report_sha256"])
+    confirmation = read(str(capture / "confirmation.json"), CONFIRMATION_SHA)
+    report = read(str(capture / "report.json"), confirmation["report_sha256"])
     securities = []
     for (market, code, name, identity), analysed, selected in zip(
             sealed.IDENTITIES, analysis["results"], pool["selected_for_price_evidence"], strict=True):
@@ -96,7 +105,7 @@ def load_study(capture_dir, analysis_path, pool_path):
             raise ValueError("frozen_research_membership_mismatch")
         raw_name = identity + "-return.json"
         raw_anchor = report["files"][raw_name]
-        raw = sealed._read(str(capture / raw_name), raw_anchor)
+        raw = read(str(capture / raw_name), raw_anchor)
         sealed._check_daily(raw, identity, dates)
         endpoints = [dict(zip(raw["fields"], row, strict=True))
                      for row in sorted(raw["rows"], key=lambda row: row[0])]
@@ -135,24 +144,27 @@ def _metrics(computed):
 
 def load_dairy_study(capture_dir, report, theme):
     """Replay the pinned live capture and bind all three selected THS indexes to A2."""
-    capture = sealed._local_path(capture_dir, directory=True)
-    replay = sealed.verify(capture, DAIRY_CONFIRMATION_SHA)
+    archive = private_history.current()
+    local = archive.path if archive else sealed._local_path
+    read = archive.json if archive else sealed._read
+    capture = local(capture_dir, directory=True)
+    replay = _verify(capture, DAIRY_CONFIRMATION_SHA, archive)
     if replay["status"] != "COMPLETE" or replay["scope"] != "LIMITED_LIVE":
         raise ValueError("dairy_replay_incomplete")
-    confirmation = sealed._read(capture / "confirmation.json", DAIRY_CONFIRMATION_SHA)
-    files = sealed._read(capture / "report.json", confirmation["report_sha256"])["files"]
-    plan = sealed._read(capture / "intent.json", files["intent.json"])["plan"]
+    confirmation = read(capture / "confirmation.json", DAIRY_CONFIRMATION_SHA)
+    files = read(capture / "report.json", confirmation["report_sha256"])["files"]
+    plan = read(capture / "intent.json", files["intent.json"])["plan"]
     dates = replay["trading_dates"]
     if (capture.name != DAIRY_BATCH or plan["schema"] != sealed.DAIRY_VERSION
             or dates[-3:] != plan["last_three"] or theme.label != "乳业"):
         raise ValueError("dairy_contract_mismatch")
 
     folders = plan["evidence_dirs"]
-    comparison = sealed._read(sealed._local_path(folders["a2"], directory=True) / "comparison.json",
+    comparison = read(local(folders["a2"], directory=True) / "comparison.json",
                               plan["comparison_sha256"])
     for sample, history, folder in zip(comparison["samples"], report.histories, ("a1", "a1", "a2"), strict=True):
-        directory = sealed._local_path(folders[folder], directory=True)
-        stats = sealed._read(directory / (sample["batch"] + ".attribution.json"), sample["anchor"])["stats"]
+        directory = local(folders[folder], directory=True)
+        stats = read(directory / (sample["batch"] + ".attribution.json"), sample["anchor"])["stats"]
         if (history["index_sha256"] != stats["index_sha256"] or history["batch_id"] != sample["batch"]
                 or history["request_target_date"] != sample["date"]):
             raise ValueError("dairy_sample_mismatch")
@@ -160,7 +172,7 @@ def load_dairy_study(capture_dir, report, theme):
     members = []
     for market, number, name, code, exchange, issuer in sealed.DAIRY_IDENTITIES:
         anchor = files[f"{code}-return.json"]
-        raw = sealed._read(capture / f"{code}-return.json", anchor)
+        raw = read(capture / f"{code}-return.json", anchor)
         sealed._check_daily(raw, code, dates, ordered=True)
         points = [dict(zip(raw["fields"], row, strict=True)) for row in raw["rows"]]
         computed = close_path(dates, [row["close"] for row in points])
@@ -178,15 +190,18 @@ def load_dairy_study(capture_dir, report, theme):
 def load_quantum_study(capture_dir, analysis_path, pool_path, verification_path):
     from overnight_quant.data.ths_history_clues import load_history
 
-    capture = sealed._local_path(capture_dir, directory=True)
-    replay = sealed.verify(str(capture), QUANTUM_CONFIRMATION_SHA)
+    archive = private_history.current()
+    local = archive.path if archive else sealed._local_path
+    read = archive.json if archive else sealed._read
+    capture = local(capture_dir, directory=True)
+    replay = _verify(str(capture), QUANTUM_CONFIRMATION_SHA, archive)
     date_series = replay["trading_dates"]
-    confirmation = sealed._read(capture / "confirmation.json", QUANTUM_CONFIRMATION_SHA)
-    report = sealed._read(capture / "report.json", confirmation["report_sha256"])
-    proof = sealed._read(verification_path, QUANTUM_VERIFICATION_SHA)
+    confirmation = read(capture / "confirmation.json", QUANTUM_CONFIRMATION_SHA)
+    report = read(capture / "report.json", confirmation["report_sha256"])
+    proof = read(verification_path, QUANTUM_VERIFICATION_SHA)
     pool_sha = sealed.QUANTUM_CONTRACT["research_pool_sha256"]
-    pool = sealed._read(pool_path, pool_sha)
-    analysis = sealed._read(analysis_path, QUANTUM_ANALYSIS_SHA)
+    pool = read(pool_path, pool_sha)
+    analysis = read(analysis_path, QUANTUM_ANALYSIS_SHA)
     codes = sealed.QUANTUM_CODES
     if (replay["status"] != "COMPLETE" or replay["scope"] != "LIMITED_LIVE"
             or len(date_series) != 21 or proof["replay"] != replay
@@ -204,7 +219,7 @@ def load_quantum_study(capture_dir, analysis_path, pool_path, verification_path)
         raise ValueError("quantum_study_identity_mismatch")
     batches = {}
     for day, source in pool["sample_batches"].items():
-        history = load_history(sealed._local_path(source["anchor_index"]), source["anchor_sha256"])
+        history = load_history(local(source["anchor_index"]), source["anchor_sha256"])
         if (history["batch_id"] != source["batch_id"] or history["request_target_date"] != day
                 or history["response_completed_at"] != source["responded_at"]):
             raise ValueError("quantum_attribution_batch_mismatch")
@@ -216,7 +231,7 @@ def load_quantum_study(capture_dir, analysis_path, pool_path, verification_path)
         code = obj["sdk_code"]
         path = f"{code}-return.json"
         anchor = report["files"][path]
-        raw = sealed._read(capture / path, anchor)
+        raw = read(capture / path, anchor)
         sealed._check_daily(raw, code, date_series)
         points = [dict(zip(raw["fields"], row, strict=True)) for row in sorted(raw["rows"], key=lambda r: r[0])]
         if (points != learned["endpoints"] or anchor != checked["returned_sha256"]

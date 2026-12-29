@@ -503,16 +503,24 @@ def _execution_time_errors(intent, response, process, started, checked, deadline
     return errors
 
 
-def verify(directory, completion_sha, returned_path, returned_sha):
+def verify(directory, completion_sha, returned_path, returned_sha, *, archive=None):
     directory = Path(directory)
-    returned_raw, returned = _load(returned_path)
-    if digest(returned_raw) != returned_sha or returned.get("output") != str(directory.resolve()):
+    read = archive.read if archive else Path.read_bytes
+
+    def load(path, limit=65536):
+        if archive is None:
+            return _load(path, limit)
+        raw = read(path, limit)
+        return raw, json.loads(raw.decode("utf-8-sig", "strict"))
+
+    returned_raw, returned = load(returned_path)
+    if digest(returned_raw) != returned_sha or returned.get("output") != str(directory if archive else directory.resolve()):
         raise ValueError("returned_result_external_anchor_invalid")
     launcher_elapsed = returned.get("launcher_elapsed_ms")
     if (returned.get("launcher_version") != VERSION or type(launcher_elapsed) not in (int, float)
             or not math.isfinite(launcher_elapsed) or not 0 <= launcher_elapsed < 10000):
         raise ValueError("launcher_budget_unconfirmed")
-    report_bytes = (directory / "python-result.json").read_bytes()
+    report_bytes = read(directory / "python-result.json")
     if digest(report_bytes) != returned.get("launcher_report_sha256"):
         raise ValueError("launcher_report_anchor_invalid")
     child_returned = json.loads(report_bytes.decode("utf-8", "strict"))
@@ -520,24 +528,24 @@ def verify(directory, completion_sha, returned_path, returned_sha):
                        "synthetic_test_only", "completion_sha256", "actual_http_requests", "requests_attempted")
     if any(returned.get(k) != child_returned.get(k) for k in identity_fields):
         raise ValueError("launcher_result_mismatch")
-    raw, completion = _load(directory / "completion.json")
+    raw, completion = load(directory / "completion.json")
     if digest(raw) != completion_sha or completion.get("version") != VERSION:
         raise ValueError("completion_external_anchor_invalid")
-    raw, execution = _load(directory / "execution.json")
+    raw, execution = load(directory / "execution.json")
     if digest(raw) != completion["execution_sha256"] or execution.get("contract_hash") != CONTRACT:
         raise ValueError("execution_anchor_invalid")
-    raw, intent = _load(directory / "intent.json")
+    raw, intent = load(directory / "intent.json")
     if digest(raw) != execution.get("intent_sha256") or any(intent.get(k) != execution.get(k) for k in ("approved_sha", "batch_id")):
         raise ValueError("intent_identity_or_anchor_invalid")
     if execution.get("request_sha256"):
-        raw, request = _load(directory / "request.json")
+        raw, request = load(directory / "request.json")
         if (digest(raw) != execution["request_sha256"] or request.get("target_date") != execution["target_date"]
                 or request.get("url") != PLAN["url"].format(D=execution["target_date"]) or request.get("method") != "GET"
                 or request.get("headers") != {"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"}):
             raise ValueError("request_identity_or_anchor_invalid")
     for artifact in execution.get("partial_artifacts", []):
         if (not re.fullmatch(r"received-[0-9]{7}\.json", artifact["file"])
-                or digest((directory / artifact["file"]).read_bytes()) != artifact["sha256"]):
+                or digest(read(directory / artifact["file"])) != artifact["sha256"]):
             raise ValueError("partial_artifact_anchor_invalid")
     elapsed = completion.get("execution_elapsed_ms")
     if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or not 0 <= elapsed < 10000:
@@ -550,11 +558,11 @@ def verify(directory, completion_sha, returned_path, returned_sha):
     response = None
     parsed = None
     if execution.get("response_sha256"):
-        raw, response = _load(directory / "response.json", 4 * PLAN["max_response_bytes"])
+        raw, response = load(directory / "response.json", 4 * PLAN["max_response_bytes"])
         if digest(raw) != execution["response_sha256"]:
             raise ValueError("response_anchor_invalid")
         if response.get("raw_sha256"):
-            raw, envelope = _load(directory / "response-bytes.json", 2 * PLAN["max_response_bytes"])
+            raw, envelope = load(directory / "response-bytes.json", 2 * PLAN["max_response_bytes"])
             if digest(raw) != response["raw_sha256"]:
                 raise ValueError("raw_anchor_invalid")
             body = base64.b64decode(envelope["body_b64"], validate=True)

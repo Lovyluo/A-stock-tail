@@ -1,9 +1,11 @@
 """Explicit append-only THS observation series. No directory discovery or anchor generation."""
+from functools import partial
 from dataclasses import dataclass
 from datetime import date
 import json
 import re
 
+from overnight_quant.data import private_history
 from overnight_quant.data.baostock_close_sample import _local_path
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.ths_history_clues import _read, load_history
@@ -73,27 +75,30 @@ def windows(samples):
 
 def _preflight(sample):
     # Check all indirections before resolve() or replay, including partial body files.
-    path = _local_path(sample.path)
-    index = json.loads(_read(path, sample.anchor, 262144).decode("utf-8-sig"))
-    directory = _local_path(index["output"], directory=True)
-    _local_path(index["returned_result"])
+    archive = private_history.for_index(sample.path)
+    local = archive.path if archive else _local_path
+    read = partial(_read, archive=archive) if archive else _read
+    path = local(sample.path)
+    index = json.loads(read(path, sample.anchor, 262144).decode("utf-8-sig"))
+    directory = local(index["output"], directory=True)
+    local(index["returned_result"])
     required = {"intent.json", "request.json", "response.json", "response-bytes.json",
                 "execution.json", "completion.json", "python-result.json"}
     files = {}
     for entry in index["files"]:
         name = entry["file"]
         if ((name not in required and not re.fullmatch(r"received-\d{7}\.json", name))
-                or name in files or _local_path(entry["path"]) != directory / name):
+                or name in files or local(entry["path"]) != directory / name):
             raise ValueError("invalid_evidence_reference")
         files[name] = entry["sha256"]
     if not required.issubset(files):
         raise ValueError("missing_evidence")
-    intent = json.loads(_read(directory / "intent.json", files["intent.json"], 65536).decode("utf-8-sig"))
+    intent = json.loads(read(directory / "intent.json", files["intent.json"], 65536).decode("utf-8-sig"))
     if (intent["batch_id"] != sample.batch or intent["target_date"] != sample.day
             or intent["contract_hash"] != CONTRACT or intent["synthetic_test_only"] is not False
-            or _local_path(intent["output"], directory=True) != directory):
+            or local(intent["output"], directory=True) != directory):
         raise ValueError("invalid_sample_binding")
-    execution = json.loads(_read(directory / "execution.json", files["execution.json"], 65536).decode("utf-8-sig"))
+    execution = json.loads(read(directory / "execution.json", files["execution.json"], 65536).decode("utf-8-sig"))
     if any(part["file"] not in files for part in execution.get("partial_artifacts", [])):
         raise ValueError("unregistered_partial")
 

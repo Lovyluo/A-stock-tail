@@ -190,20 +190,22 @@ def _source_key(row):
     return row["market"], row["code"], row["name"]
 
 
-def _dairy_attribution(folder, sample, day):
+def _dairy_attribution(folder, sample, day, archive=None):
+    read = archive.json if archive else _read
+    digest = archive.digest if archive else _sha
     batch = f"wp2b2-ths-{day.replace('-', '')}-01"
     _require((sample["date"], sample["batch"]) == (day, batch), "sample_date_or_batch_mismatch")
-    attribution = _read(folder / f"{batch}.attribution.json", sample["anchor"])
+    attribution = read(folder / f"{batch}.attribution.json", sample["anchor"])
     stats = attribution["stats"]
     _require(stats["requested"] == day and stats["batch"] == batch and stats["replay"] == "PASSED",
              "attribution_provenance_mismatch")
-    index = _read(folder / f"{batch}.anchors.json", stats["index_sha256"])
+    index = read(folder / f"{batch}.anchors.json", stats["index_sha256"])
     _require(index["batch"] == batch and index["target"] == day and index["exit"] == 0
              and index["completion_sha256"] == stats["completion_sha256"]
-             and _sha(index["returned_result"]) == index["returned_sha256"], "receipt_mismatch")
+             and digest(index["returned_result"]) == index["returned_sha256"], "receipt_mismatch")
     files = index["files"]
     _require(any(f["file"] == "completion.json" and f["sha256"] == index["completion_sha256"]
-                 for f in files) and all(_sha(f["path"]) == f["sha256"] for f in files),
+                 for f in files) and all(digest(f["path"]) == f["sha256"] for f in files),
              "sample_files_mismatch")
     members = {_source_key(row) for row in attribution["rows"] if "乳业" in row["labels"]}
     _require(all(row["date"] == day for row in attribution["rows"])
@@ -211,14 +213,16 @@ def _dairy_attribution(folder, sample, day):
     return members
 
 
-def _dairy_disclosures(folder, identity, dates):
-    pdfs = _read(folder / "pdf-evidence.json", identity["pdf_evidence_sha256"])
-    locators = _read(folder / "locator-receipts.json", identity["locator_receipts_sha256"])
-    periods = _read(folder / "period.json", identity["period_sha256"])["items"]
+def _dairy_disclosures(folder, identity, dates, archive=None):
+    read = archive.json if archive else _read
+    digest = archive.digest if archive else _sha
+    pdfs = read(folder / "pdf-evidence.json", identity["pdf_evidence_sha256"])
+    locators = read(folder / "locator-receipts.json", identity["locator_receipts_sha256"])
+    periods = read(folder / "period.json", identity["period_sha256"])["items"]
     for item in [*pdfs, *locators]:
         filename = item["file"]
         _require(PureWindowsPath(filename).name == filename and
-                 _sha(folder / "official" / filename) == item["sha256"], "official_file_mismatch")
+                 digest(folder / "official" / filename) == item["sha256"], "official_file_mismatch")
     by_id = {doc["id"]: doc for doc in pdfs}
     _require(len(by_id) == len(pdfs), "ambiguous_disclosure_id")
     for expected, entry, locator, period in zip(
@@ -237,14 +241,17 @@ def _dairy_disclosures(folder, identity, dates):
                  "identity_proof_mismatch")
 
 
-def _dairy_evidence(paths):
+def _dairy_evidence(paths, archive=None):
+    read = archive.json if archive else _read
+    digest = archive.digest if archive else _sha
     """Follow the pinned A1 -> A2 -> A3 links, never paths from an unverified document."""
     contract = DAIRY_CONTRACT
     _require(set(paths) == {"a1", "a2", "a3"}, "dairy_evidence_paths_required")
-    a1, a2, a3 = (_local_path(paths[k], directory=True) for k in ("a1", "a2", "a3"))
-    pool = _read(a1 / "research-universe.json", contract["research_pool_sha256"])
-    comparison = _read(a2 / "comparison.json", contract["comparison_sha256"])
-    identity = _read(a3 / "identity.json", contract["identity_sha256"])
+    local = archive.path if archive else _local_path
+    a1, a2, a3 = (local(paths[k], directory=True) for k in ("a1", "a2", "a3"))
+    pool = read(a1 / "research-universe.json", contract["research_pool_sha256"])
+    comparison = read(a2 / "comparison.json", contract["comparison_sha256"])
+    identity = read(a3 / "identity.json", contract["identity_sha256"])
     rules = pool["rules"]
     _require(rules["approved_head"] == identity["sha"] == contract["evidence_sha"]
              and rules["tree"] == identity["tree"] == contract["evidence_tree"]
@@ -254,12 +261,12 @@ def _dairy_evidence(paths):
     _require(pool["status"] == "FROZEN" and pool["selected_label"] == comparison["topic"] == "乳业"
              and [_source_key(r) for r in pool["members"]] == frozen
              and [_source_key(r) for r in comparison["frozen"]] == frozen
-             and _sha(a1 / "eligible.json") == pool["eligible_sha256"]
-             and _sha(a1 / "shared-labels.json") == pool["shared_sha256"], "frozen_pool_mismatch")
+             and digest(a1 / "eligible.json") == pool["eligible_sha256"]
+             and digest(a1 / "shared-labels.json") == pool["shared_sha256"], "frozen_pool_mismatch")
     samples = comparison["samples"]
     _require([s["anchor"] for s in samples[:2]] == rules["inputs"], "attribution_link_mismatch")
     dates = contract["last_three"]
-    first, second, third = [_dairy_attribution(folder, s, d)
+    first, second, third = [_dairy_attribution(folder, s, d, archive)
                             for folder, s, d in zip((a1, a1, a2), samples, dates, strict=True)]
     through = first & second & third
     _require(first | second == set(frozen) and through and through == {_source_key(r) for r in comparison["all_three"]}
@@ -268,10 +275,10 @@ def _dairy_evidence(paths):
     _require(identity["scope"] == "WP2-B2-A3_STATIC_IDENTITY_ONLY" and identity["authorized_for_capture"] is False
              and identity["natural_range"] == [contract["calendar_start"], contract["cutoff"]],
              "static_identity_scope_mismatch")
-    _dairy_disclosures(a3, identity, dates)
+    _dairy_disclosures(a3, identity, dates, archive)
 
 
-def _validate(plan):
+def _validate(plan, *, archive=None):
     contract = _contract(plan.get("schema"))
     extra = {"run_date", "window_start", "window_end", "output", "approved_sha",
              "identity_status", "scope", "sdk_wheel"}
@@ -283,9 +290,13 @@ def _validate(plan):
     day = _day(plan["run_date"])
     start, end = (_stamp(plan[k]) for k in ("window_start", "window_end"))
     _require(start < end and start.date() == end.date() == day, "plan_window_invalid")
-    output = _local_path(plan["output"], directory=True, allow_missing_leaf=True)
+    if archive:
+        output = archive.path(plan["output"], directory=True)
+        location = archive.physical(output / "intent.json").parent
+    else:
+        output = location = _local_path(plan["output"], directory=True, allow_missing_leaf=True)
     # Only the directory entry matters, even if .git itself is a reparse point.
-    _require(all(_attributes(p / ".git") is None for p in output.parents),
+    _require(all(_attributes(p / ".git") is None for p in location.parents),
              "output_must_be_outside_repository")
     _require(re.fullmatch("[a-f0-9]{40}", plan["approved_sha"]), "plan_code_invalid")
     size = {VERSION: "five", QUANTUM_VERSION: "four", DAIRY_VERSION: "three"}[plan["schema"]]
@@ -295,9 +306,10 @@ def _validate(plan):
     if contract is DAIRY_CONTRACT:
         _require(day > _day(contract["cutoff"]), "run_must_follow_cutoff")
         _require(plan["approved_sha"] != contract["evidence_sha"], "historical_sha_not_executable")
-        _dairy_evidence(plan["evidence_dirs"])
+        _dairy_evidence(plan["evidence_dirs"], archive)
     if plan["scope"] == "LIMITED_LIVE":
-        _require(_sha(plan["sdk_wheel"]) == WHEEL_SHA, "sdk_wheel_anchor_mismatch")
+        digest = archive.digest if archive else _sha
+        _require(digest(plan["sdk_wheel"]) == WHEEL_SHA, "sdk_wheel_anchor_mismatch")
     else:
         _require(plan["sdk_wheel"] is None, "fixture_cannot_load_sdk")
     return output
@@ -564,8 +576,9 @@ def _clock(value, start, end):
     return value
 
 
-def _replay(root, intent, report):
+def _replay(root, intent, report, archive=None):
     """Re-evaluate evidence; a worker success flag never certifies a batch."""
+    read = archive.json if archive else _read
     plan = intent["plan"]
     contract = _contract(plan.get("schema"))
     messages = _messages(contract)
@@ -574,7 +587,7 @@ def _replay(root, intent, report):
              "replay_plan_mismatch")
     _require(plan["identity_status"] == dict.fromkeys(codes, "SUPPORTED_STATIC"), "replay_identity_unproven")
     if contract is DAIRY_CONTRACT:
-        _require(_validate(plan) == root, "replay_output_mismatch")
+        _require(_validate(plan, archive=archive) == root, "replay_output_mismatch")
         live = plan["scope"] == "LIMITED_LIVE"
         auth, fixture = intent["approval_sha256"], intent["fixture_sha256"]
         _require((fixture if live else auth) is None and re.fullmatch("[a-f0-9]{64}", auth if live else fixture),
@@ -582,7 +595,7 @@ def _replay(root, intent, report):
     start, work, hard = (intent[k] for k in ("start", "work_deadline", "hard_deadline"))
     _require(math.isfinite(start) and work == start + 115 and hard == work + 5, "intent_deadline_invalid")
     process = report["process"]
-    worker = _read(root / "worker-result.json") if "worker-result.json" in report["files"] else None
+    worker = read(root / "worker-result.json") if "worker-result.json" in report["files"] else None
     _require(process.get("ok") is True and process.get("cleanup_complete") is True and
              process.get("pipes_closed") is True and process.get("tree_empty_observed") is True
              and process.get("request_timed_out") is False
@@ -606,11 +619,11 @@ def _replay(root, intent, report):
         names = [f"{stage}-{suffix}.json" for suffix in ("call", "message", "return")]
         _require(set(names) <= set(report["files"]), "missing_stage_evidence")
         required.update(names)
-        call, message, returned = (_read(root / name) for name in names)
+        call, message, returned = (read(root / name) for name in names)
         dispatch_start = _clock(call["clock"], previous, work)
         if stage == "login":
             _require("login-connection.json" in report["files"], "missing_connection_evidence")
-            connection = _read(root / "login-connection.json")
+            connection = read(root / "login-connection.json")
             endpoint = "TEST_ONLY" if plan["scope"] == "TEST_ONLY" else ["public-api.baostock.com", 10030]
             _require(connection["value"] == endpoint, "connection_evidence_mismatch")
             dispatch_start = _clock(connection["clock"], dispatch_start, work)
@@ -645,25 +658,28 @@ def _files(root):
     return files
 
 
-def _conclusion(root, intent, report):
+def _conclusion(root, intent, report, archive=None):
     try:
-        return {"status": "COMPLETE", "trading_dates": _replay(root, intent, report)}
+        return {"status": "COMPLETE", "trading_dates": _replay(root, intent, report, archive)}
     except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
         return {"status": "FAILED", "reason": str(exc)}
 
 
-def verify(root, anchor):
-    root = _local_path(root, directory=True)
-    confirmation = _read(root / "confirmation.json", anchor)
-    report = _read(root / "report.json", confirmation["report_sha256"])
-    _require(report["files"] == _files(root), "batch_evidence_anchor_mismatch")
-    intent = _read(root / "intent.json", report["files"]["intent.json"])
+def verify(root, anchor, *, archive=None):
+    local = archive.path if archive else _local_path
+    read = archive.json if archive else _read
+    files = archive.files if archive else _files
+    root = local(root, directory=True)
+    confirmation = read(root / "confirmation.json", anchor)
+    report = read(root / "report.json", confirmation["report_sha256"])
+    _require(report["files"] == files(root), "batch_evidence_anchor_mismatch")
+    intent = read(root / "intent.json", report["files"]["intent.json"])
     _require(Path(intent["plan"]["output"]) == root and intent["plan"]["scope"] == confirmation["scope"],
              "batch_scope_or_location_mismatch")
-    conclusion = _conclusion(root, intent, report)
+    conclusion = _conclusion(root, intent, report, archive)
     if conclusion["status"] == "COMPLETE":
         try:
-            worker = _read(root / "worker-result.json")
+            worker = read(root / "worker-result.json")
             _clock(confirmation["observed_clock"], worker["clock"], intent["hard_deadline"])
         except ValueError as exc:
             conclusion = {"status": "FAILED", "reason": str(exc)}
