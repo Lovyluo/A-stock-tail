@@ -1,11 +1,13 @@
 """Read-only attribution browsing, never a current market or security action gate."""
 from __future__ import annotations
 
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
 import re
 
+from overnight_quant.data import private_history
 from overnight_quant.data.ths_single_sample import verify
 
 VERSION = "ths_historical_clues_v1"
@@ -15,11 +17,14 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _read(path, anchor, limit):
+def _read(path, anchor, limit, *, archive=None):
     if not isinstance(anchor, str) or not re.fullmatch(r"[a-f0-9]{64}", anchor):
         raise ValueError("external_anchor_required")
-    with Path(path).open("rb") as stream:
-        raw = stream.read(limit + 1)
+    if archive:
+        raw = archive.read(path, limit)
+    else:
+        with Path(path).open("rb") as stream:
+            raw = stream.read(limit + 1)
     if len(raw) > limit or _sha(raw) != anchor:
         raise ValueError("historical_file_anchor_changed")
     return raw
@@ -111,16 +116,19 @@ def explain_sample(sample, request, response, *, trusted_catalog=None):
 
 
 def load_history(index_path, index_sha, *, trusted_catalog=None):
-    raw = _read(index_path, index_sha, 262144)
+    archive = private_history.for_index(index_path)
+    read = partial(_read, archive=archive) if archive else _read
+    raw = read(index_path, index_sha, 262144)
     index = json.loads(raw.decode("utf-8-sig", "strict"))
-    directory = Path(index["output"]).resolve(strict=True)
+    directory = (archive.path(index["output"], directory=True) if archive
+                 else Path(index["output"]).resolve(strict=True))
     files, snapshots = {}, {}
     for entry in index["files"]:
         name = entry["file"]
         if (not isinstance(name, str) or Path(name).name != name or name in files
-                or Path(entry["path"]).resolve() != directory / name):
+                or (archive.path(entry["path"]) if archive else Path(entry["path"]).resolve()) != directory / name):
             raise ValueError("historical_file_identity_invalid")
-        value = _read(entry["path"], entry["sha256"], 4 * 1048576)
+        value = read(entry["path"], entry["sha256"], 4 * 1048576)
         if type(entry["bytes"]) is not int or len(value) != entry["bytes"]:
             raise ValueError("historical_file_length_invalid")
         files[name], snapshots[name] = entry, value
@@ -128,18 +136,19 @@ def load_history(index_path, index_sha, *, trusted_catalog=None):
         raise ValueError("historical_files_missing")
     if files["completion.json"]["sha256"] != index["completion_sha256"]:
         raise ValueError("historical_completion_anchor_conflict")
-    returned = _read(index["returned_result"], index["returned_sha256"], 262144)
-    verified = verify(directory, index["completion_sha256"], index["returned_result"], index["returned_sha256"])
+    returned = read(index["returned_result"], index["returned_sha256"], 262144)
+    replay = partial(verify, archive=archive) if archive else verify
+    verified = replay(directory, index["completion_sha256"], index["returned_result"], index["returned_sha256"])
     if (verified["evidence_integrity_verified"] is not True or verified["capture_execution_result"] != "PASSED"
             or verified["execution_time_verified"] is not True or verified["synthetic_test_only"] is not False):
         raise ValueError("real_confirmed_historical_sample_required")
     # Re-read on every interaction; neither page state nor mtime is an integrity cache.
-    if _read(index_path, index_sha, 262144) != raw:
+    if read(index_path, index_sha, 262144) != raw:
         raise ValueError("historical_index_changed")
     for name, entry in files.items():
-        if _read(entry["path"], entry["sha256"], 4 * 1048576) != snapshots[name]:
+        if read(entry["path"], entry["sha256"], 4 * 1048576) != snapshots[name]:
             raise ValueError("historical_file_changed_during_read")
-    if _read(index["returned_result"], index["returned_sha256"], 262144) != returned:
+    if read(index["returned_result"], index["returned_sha256"], 262144) != returned:
         raise ValueError("historical_returned_result_changed")
     intent = json.loads(snapshots["intent.json"].decode("utf-8-sig"))
     result = explain_sample(verified["sample"], json.loads(snapshots["request.json"].decode("utf-8-sig")),
