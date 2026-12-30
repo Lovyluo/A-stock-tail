@@ -1,4 +1,5 @@
 """Historical label observation on the existing dashboard."""
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from html import escape
@@ -12,8 +13,10 @@ from overnight_quant.data.market_calendar import CN_TZ
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.theme_strength import percent
 from overnight_quant.data.theme_relative_strength import compare
+from overnight_quant.data.theme_price_strength import frozen_intervals, original_pair, pool
 from overnight_quant.ui import frozen_close_research as prices
 from overnight_quant.ui import theme_discovery
+from overnight_quant.ui import theme_price_strength as price_view
 from overnight_quant.ui import theme_relative_strength as relative
 from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches, render_sample
 
@@ -261,28 +264,65 @@ def _study_label(dates, batches):
         return "量子科技"
 
 
-def _prices(st, theme, report, scope, days, *, summarized=False):
-    dates = [h["request_target_date"] for h in report.histories]
-    if theme.label != _study_label(dates, [h["batch_id"] for h in report.histories]):
-        _detail(st, theme, report, days, without_prices=True, summarized=summarized)
-        st.caption("价格研究 · 暂无可比材料")
-        return
+@dataclass(frozen=True)
+class _Study:
+    label: str
+    data: dict | None = None
+    note: str = ""
+    observations: dict | None = None
+    segments: tuple = ()
+
+    @property
+    def headline(self):
+        if not self.data:
+            return "价格材料核验失败"
+        return ("末段 · " if len(self.segments) > 1 else "") + price_view.headline(self.segments[-1])
+
+
+def _study(report, dates):
+    # Only this render shares the verified result between lists and detail.
+    label = _study_label(dates, [h["batch_id"] for h in report.histories])
+    theme = next((t for t in report.themes if t.label == label), None)
+    if not theme:
+        return None
     try:
+        pair = pool(theme, dates) if len(dates) == 2 else None
         if dates == list(DAIRY):
             study = prices.research.load_dairy_study(os.environ["FROZEN_DAIRY_CAPTURE"], report, theme)
         else:
             study = prices.load_quantum(os.environ[prices.QUANTUM_CONFIG])
         note = _price_scope(study, theme, report)
         observations = compare(theme, study, dates) if len(dates) == 3 else None
-    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError):
+        segments = (original_pair(pair, study),) if pair else frozen_intervals(theme, dates, observations)
+        return _Study(label, study, note, observations, segments)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError):
+        return _Study(label)
+
+
+def _prices(st, theme, report, scope, days, linked, *, summarized=False):
+    dates = [h["request_target_date"] for h in report.histories]
+    if not linked or theme.label != linked.label:
+        if summarized:
+            price_view.unavailable(st, theme, dates)
+        _detail(st, theme, report, days, without_prices=True, summarized=summarized)
+        st.caption("价格研究 · 暂无可比材料")
+        return
+    if not linked.data:
         st.info("独立价格材料未通过核对，已停止整组价格比较。以下仅展示来源归因。")
         _detail(st, theme, report, days, summarized=summarized)
         return
-    if observations:
-        relative.summary(st, theme, dates, observations, note)
-        return study, observations
+    study, note = linked.data, linked.note
+    if summarized:
+        price_view.summary(st, linked.segments, note)
+    if linked.observations:
+        relative.summary(st, theme, dates, linked.observations, "" if summarized else note)
+        return study, linked.observations, linked.segments if summarized else ()
+    if summarized:
+        price_view.pair_table(st, linked.segments[0])
+        price_view.contrast(st, linked.segments)
     _detail(st, theme, report, days, summarized=summarized)
-    st.write(note)
+    if not summarized:
+        st.write(note)
     st.caption("价格统计不代表整个题材，归因也不代表公司确认。")
     if st.toggle("查看独立四股历史价格研究", key=f"tc_prices:{scope}"):
         prices.render_quantum_study(st, study)
@@ -598,8 +638,9 @@ def _render_report(st, report, discovery, prefix=""):
     scope = prefix + ":".join(h["index_sha256"] for h in report.histories)
     st.html(_STYLE)
     _samples(st, report)
+    linked = _study(report, dates)
     if discovery:
-        theme = theme_discovery.pick(st, report, scope, _study_label(dates, [h["batch_id"] for h in report.histories]))
+        theme = theme_discovery.pick(st, report, scope, linked)
         right = st
     else:
         _overview(st, report, days)
@@ -607,7 +648,7 @@ def _render_report(st, report, discovery, prefix=""):
         with left:
             theme = _picker(st, report, scope)
     if theme:
-        comparison = _prices(right, theme, report, scope, days, summarized=discovery)
+        comparison = _prices(right, theme, report, scope, days, linked, summarized=discovery)
         if comparison:
             relative.render(st, theme, report, scope, *comparison)
             with st.expander("题材提及范围与成员变化"):
