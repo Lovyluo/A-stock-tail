@@ -10,6 +10,7 @@ from overnight_quant.data import theme_registry as registry
 from overnight_quant.data import theme_update
 from overnight_quant.data.market_calendar import CN_TZ
 from overnight_quant.data.theme_changes import load_group, member
+from overnight_quant.data.theme_strength import percent
 from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.ui import frozen_close_research as prices
 from overnight_quant.ui import theme_discovery
@@ -45,10 +46,6 @@ def _groups(batches):
             name = f"{days[0]} 至 {days[-1]} · {len(days)} 份"
             choices[name] = {day: group[day] for day in days}
     return choices
-
-
-def _pct(value):
-    return f"{float(100 * value):.2f}%"
 
 
 def _names(people):
@@ -88,7 +85,7 @@ def _samples(st, report):
     st.html('<div class="tc-samples">' + "".join(rows) + '</div>')
     origin = "含隔离演练材料，不代表真实更新" if any(
         h.get("synthetic_test_only") for h in report.histories) else "THS 历史样本"
-    st.caption(f"{origin} · 标记日与取得时间（北京）分列。覆盖未知，样本量可变，不能判断市场强弱。")
+    st.caption(f"{origin} · 北京时间，覆盖未知。样本变化不代表市场强弱。")
 
 
 def _overview(st, report, days):
@@ -196,15 +193,16 @@ def explanation(theme, days):
     return "".join(parts)
 
 
-def _detail(st, theme, report, days, *, without_prices=False):
-    st.html(f'<h2 class="tc-label">{escape(theme.label)}</h2>')
-    st.html(f'<div class="tc-fact">{escape(explanation(theme, days))}</div>')
+def _detail(st, theme, report, days, *, without_prices=False, summarized=False):
+    if not summarized:
+        st.html(f'<h2 class="tc-label">{escape(theme.label)}</h2>')
+        st.html(f'<div class="tc-fact">{escape(explanation(theme, days))}</div>')
     if without_prices and len(days) == 3:
         relative.structure(st, theme, [h["request_target_date"] for h in report.histories])
     rows = []
     for day, group, share, total in zip(days, theme.members, theme.shares, report.totals):
         value = f"{len(group)} / {total}" if group else "未见"
-        ratio = _pct(share) if share is not None else "不计算"
+        ratio = percent(share) if share is not None else "不计算"
         rows.append(f"<tr><td>{day}</td><td>{value}</td><td>{ratio}</td></tr>")
     st.html('<table class="tc-table"><thead><tr><th>标记日</th><th>关联 / 样本</th><th>样本内占比</th></tr>'
             '</thead><tbody>' + "".join(rows) + '</tbody></table>')
@@ -215,8 +213,8 @@ def _detail(st, theme, report, days, *, without_prices=False):
             st.caption("至少一份未见，数量变化、留存和占比变化不计算。")
             continue
         st.markdown(f"**{period} · {change.movement}**")
-        st.caption(f"关联 {change.count_delta:+d} 个　占比 {float(100*change.share_delta):+.2f} 个百分点　"
-                   f"留存 {len(change.kept)}/{len(theme.members[i])}（{_pct(change.retention)}）")
+        st.caption(f"关联 {change.count_delta:+d} 个　占比 {percent(change.share_delta, delta=True)}　"
+                   f"留存 {len(change.kept)}/{len(theme.members[i])}（{percent(change.retention)}）")
         groups = [("延续", change.kept), ("相对前份新见", change.new), ("本次未见", change.missing)]
         if i == 1 and theme.returning:
             groups = [("延续", change.kept), ("本组首次见", change.new - theme.returning),
@@ -228,6 +226,8 @@ def _detail(st, theme, report, days, *, without_prices=False):
                 st.html(f'<div class="tc-line"><b>{title}</b>　{escape(_names(people))}</div>')
     st.caption("成员按来源市场原值、代码、名称精确匹配。未见不代表退出，重复提及不证明持续上涨。")
     with st.expander("关联对象与完整来源理由"):
+        if summarized:
+            st.html(f'<div class="tc-line">{escape(explanation(theme, days))}</div>')
         for history, rows in zip(report.histories, theme.records):
             st.caption(f"{history['request_target_date']} · {history['batch_id']} · 来源行号从 0 起")
             if not rows:
@@ -261,10 +261,10 @@ def _study_label(dates, batches):
         return "量子科技"
 
 
-def _prices(st, theme, report, scope, days):
+def _prices(st, theme, report, scope, days, *, summarized=False):
     dates = [h["request_target_date"] for h in report.histories]
     if theme.label != _study_label(dates, [h["batch_id"] for h in report.histories]):
-        _detail(st, theme, report, days, without_prices=True)
+        _detail(st, theme, report, days, without_prices=True, summarized=summarized)
         st.caption("价格研究 · 暂无可比材料")
         return
     try:
@@ -276,12 +276,12 @@ def _prices(st, theme, report, scope, days):
         observations = compare(theme, study, dates) if len(dates) == 3 else None
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError):
         st.info("独立价格材料未通过核对，已停止整组价格比较。以下仅展示来源归因。")
-        _detail(st, theme, report, days)
+        _detail(st, theme, report, days, summarized=summarized)
         return
     if observations:
         relative.summary(st, theme, dates, observations, note)
         return study, observations
-    _detail(st, theme, report, days)
+    _detail(st, theme, report, days, summarized=summarized)
     st.write(note)
     st.caption("价格统计不代表整个题材，归因也不代表公司确认。")
     if st.toggle("查看独立四股历史价格研究", key=f"tc_prices:{scope}"):
@@ -318,6 +318,7 @@ _STYLE = """
 def _latest_header(st):
     st.html("""<style>
     .st-key-tc_toolbar [data-testid="stHorizontalBlock"] {flex-wrap:nowrap;align-items:center;gap:6px}
+    .stMainBlockContainer [data-testid="stVerticalBlock"]:has(.st-key-tc_toolbar) {gap:8px}
     .st-key-tc_toolbar [data-testid="stColumn"] {min-width:0!important}
     .st-key-tc_toolbar [data-testid="stColumn"]:last-child {flex:0 0 auto!important;width:auto!important}
     .tc-current {display:flex;align-items:baseline;gap:3px 16px;flex-wrap:wrap;
@@ -326,7 +327,12 @@ def _latest_header(st):
     .tc-current small {color:light-dark(#52616c,#c0cbd5);font-weight:400;font-size:13px}
     .st-key-tc_update [data-testid="stHorizontalBlock"] {gap:6px}
     .st-key-tc_update [data-testid="stButton"] button {width:100%}
-    @media(max-width:640px){.tc-current {flex-direction:column}}
+    @media(max-width:640px){
+      .tc-current {gap:2px 8px;font-size:12px}
+      .tc-current b {width:100%;font-size:14px}
+      .tc-current small {font-size:12px}
+      .st-key-tc_update [data-testid="stHorizontalBlock"] {gap:1px}
+    }
     </style>""")
     title, action = st.container(key="tc_toolbar").columns([3, 1])
     title.html('<h1 style="font-size:1.6rem;padding:0;margin:0">题材发现</h1>')
@@ -557,7 +563,9 @@ def _registered(st, path, discovery):
     if gap:
         st.caption(gap)
     if report is None:
-        st.info("本窗口仅有一份历史样本，缺少比较依据。以下只展示来源原文。")
+        st.info("本窗口仅有一份历史样本，缺少比较依据。来源覆盖未知，不判断变化。")
+        if discovery:
+            theme_discovery.single_sample(st, histories[0])
         render_sample(st, histories[0], st.empty())
         return
     _render_report(st, report, discovery, prefix=window_key + ":")
@@ -599,12 +607,17 @@ def _render_report(st, report, discovery, prefix=""):
         with left:
             theme = _picker(st, report, scope)
     if theme:
-        comparison = _prices(right, theme, report, scope, days)
+        comparison = _prices(right, theme, report, scope, days, summarized=discovery)
         if comparison:
             relative.render(st, theme, report, scope, *comparison)
             with st.expander("题材提及范围与成员变化"):
                 _detail(st, theme, report, days)
     with st.expander("统计口径与核验详情"):
+        if discovery:
+            st.caption("扩张延续：占比增量、末份广度、留存率、末段共同人数依次降序。"
+                       "广度：末份人数、末段有无延续、出现份数依次降序。新见：末份人数降序。"
+                       "后两榜至少两人。最终按原文字序，按未舍入值判断并列。"
+                       "贯穿比例以各份成员并集为分母，新增比例以末份成员为分母。")
         st.caption("同一份同一标签按来源组合去重，保留完整原文。相对前份新见包括再次出现。"
                    "登记次序不代表连续交易日。数量和占比严格同向才判扩大或收缩。未见不补零。"
                    "用途依据 UNKNOWN，明文 HTTP，行内日期不证明当时已知。")
