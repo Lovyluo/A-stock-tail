@@ -5,11 +5,7 @@ from overnight_quant.data import frozen_close_research as research
 from overnight_quant.data.relative_group import Outcome, association, evaluate
 from overnight_quant.data.theme_changes import member
 from overnight_quant.ui import frozen_close_research as prices
-
-
-def signed(value):
-    text = research.percent(value)
-    return "+" + text if value > 0 and text != "0.00%" else text
+from overnight_quant.ui.theme_price_strength import contrast, signed
 
 
 def structure(st, theme, days):
@@ -25,13 +21,13 @@ def structure(st, theme, days):
     elif not a or not b or not c:
         title, detail = "关联证据不足", "部分样本未见该标签，不能据此判断成员退出。"
     elif count < 3:
-        title, detail = "比较对象不足", f"前两份合计 {count} 个来源对象，不足 3 个，不计算组内相对表现。"
+        title, detail = "比较对象不足", f"前两份合计 {count} 个来源对象，不足 3 个，不判定核心股历史观察条件。"
     else:
         title = "价格证据不足"
         detail = (f"前两份合计 {count} 个来源对象，贯穿三份："
                   + "、".join(f"{name} {code}" for _, code, name in sorted(theme.common))
                   + "。缺少经身份核对的整组可比价格，暂不能判断是否符合历史条件。")
-    st.html(f'<div class="tc-line rs-structure"><b>{title}</b><br>{escape(detail)}</div>')
+    st.html(f'<div class="tc-line rs-structure"><b>核心股观察 · {title}</b><br>{escape(detail)}</div>')
 
 
 def summary(st, theme, days, observations, note):
@@ -120,7 +116,7 @@ def _evidence(st, theme, report, key):
                 st.html(f'<div class="tc-line">{escape(row["reason_raw"])}</div>')
 
 
-def render(st, theme, report, scope, study, observations):
+def render(st, theme, report, scope, study, observations, segments=()):
     stocks = {s["identity"]: s for s in study["securities"]}
     dates = study["dates"]
     _table(st, theme, observations, stocks, dates[-3:])
@@ -143,6 +139,8 @@ def render(st, theme, report, scope, study, observations):
     prices._chart(st, code, stock["endpoints"], stock["path"]["normalized"], batch="relative:" + scope)
     st.caption(f"BaoStock · {dates[0]} 至 {study['D']} 前复权收盘，首点 = 100。"
                f"取得 {prices._time(stock['received_at'])}（北京）。状态语义 UNKNOWN，可交易性未核验。")
+    if segments:
+        contrast(st, segments)
     st.markdown("**证券身份与风险**" if study["batch"] == research.DAIRY_BATCH else "**公司披露与风险**")
     st.caption(stock["disclosure_dates"].replace(" effective", "（生效）"))
     st.text(stock["disclosure"])

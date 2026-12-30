@@ -78,6 +78,7 @@ _STRENGTH_STYLE = """
 .ts-line {border-bottom:1px solid #87999240;padding:0 0 8px}
 .ts-focus {border-left:3px solid var(--accent);padding:0 10px}
 .ts-line b,.ts-focus b {color:var(--accent)}
+.ts-price {font-size:13px;color:light-dark(#415d72,#c1d4e8)}
 .ts-metrics {display:flex;gap:4px 20px;flex-wrap:wrap}
 .st-key-strength_home {--accent:light-dark(#08736b,#70deca)}
 .st-key-strength_caution,.ts-focus.caution {--accent:light-dark(#98431d,#ffb78c)}
@@ -110,7 +111,18 @@ def _line(item):
     return text
 
 
-def _board(st, title, items, scope, open_theme, *, expansion=False, ranked=True):
+def _price_line(item, linked):
+    if len(item.theme.members) < 2:
+        return ""
+    if linked and linked.label == item.label:
+        text = linked.headline
+    else:
+        n = len(item.theme.members[-2] | item.theme.members[-1])
+        text = f"末两份并集 {n} 个 · 缺同段价格" if n else "末两份未见"
+    return f'<div class="ts-price">{text}</div>'
+
+
+def _board(st, title, items, scope, open_theme, *, expansion=False, ranked=True, linked=None):
     st.html(f'<div class="ts-title">{title} <small>共 {len(items)} 项</small></div>')
     if not items:
         st.caption("本窗口无符合项")
@@ -129,10 +141,10 @@ def _board(st, title, items, scope, open_theme, *, expansion=False, ranked=True)
         else:
             metric = x.theme.last_movement
             detail = _line(x)
-        st.html(f'<div class="ts-line"><b>{metric}{note}</b>　{detail}</div>')
+        st.html(f'<div class="ts-line"><b>{metric}{note}</b>　{detail}{_price_line(x, linked)}</div>')
 
 
-def highlights(st, findings, scope, open_theme, *, single=False):
+def highlights(st, findings, scope, open_theme, *, single=False, linked=None):
     st.html(_STRENGTH_STYLE)
     with st.container(key="strength_home"):
         if single:
@@ -153,19 +165,19 @@ def highlights(st, findings, scope, open_theme, *, single=False):
                       "末份：" + names(item.theme.members[-1]))
             tone = "caution" if group is findings.caution else ""
             right.html(f'<div class="ts-focus {tone}"><b>{title}</b>　{_line(item)}'
-                       f'　<span style="display:inline-block">{escape(people)}</span></div>')
+                       f'　<span style="display:inline-block">{escape(people)}</span>{_price_line(item, linked)}</div>')
         if not found:
             st.caption("本期没有扩大且延续、多成员新见、收缩或方向冲突的题材。")
         st.caption("扩张看占比增量，广度和新见看末份对象数。主指标相同标并列；同一对象可关联多题材，不是独立确认。")
         a, b, c = st.columns(3)
         with a:
-            _board(st, "扩张延续榜", findings.expansion, scope, open_theme, expansion=True)
+            _board(st, "扩张延续榜", findings.expansion, scope, open_theme, expansion=True, linked=linked)
         with b:
-            _board(st, "题材广度榜", findings.breadth, scope, open_theme)
+            _board(st, "题材广度榜", findings.breadth, scope, open_theme, linked=linked)
         with c:
-            _board(st, "新见题材榜", findings.new, scope, open_theme)
+            _board(st, "新见题材榜", findings.new, scope, open_theme, linked=linked)
         with st.container(key="strength_caution"):
-            _board(st, "收缩与分歧", findings.caution, scope, open_theme, ranked=False)
+            _board(st, "收缩与分歧", findings.caution, scope, open_theme, ranked=False, linked=linked)
 
 
 def evidence(st, item, findings):
@@ -216,7 +228,7 @@ def clear_selection():
     st.session_state.pop("discovery_detail", None)
 
 
-def pick(st, report, scope, price_label):
+def pick(st, report, scope, linked):
     stats = overview(report)
     total = len(report.themes)
     st.html("""<style>
@@ -266,11 +278,12 @@ def pick(st, report, scope, price_label):
         evidence(st, item, findings)
         return item.theme
 
-    if price_label in matches:
-        st.button(f"{price_label} · 查看组内价格比较", icon=":material/show_chart:",
-                  on_click=open_theme, args=(price_label,), key="td_prices:" + scope)
+    if linked and linked.label in matches:
+        st.button(f"{linked.label} · 查看组内价格比较" if linked.data else f"{linked.label} · 查看核验缺口",
+                  icon=":material/show_chart:", on_click=open_theme, args=(linked.label,), key="td_prices:" + scope)
+        st.caption(linked.headline)
     if category == "发现概览" and not query:
-        highlights(st, findings, scope, open_theme)
+        highlights(st, findings, scope, open_theme, linked=linked)
         return None
     st.caption("按原文字序，分类可重叠。变化看末两份，新见仅指本组。")
     pages = (len(matches) + 5) // 6
@@ -280,5 +293,5 @@ def pick(st, report, scope, price_label):
     for index in range(0, len(items), 2):
         for col, theme in zip(st.columns(2), items[index:index+2]):
             _link(col, findings.items[theme.label], open_theme, str(context))
-            col.html(snapshot(theme))
+            col.html(snapshot(theme) + _price_line(findings.items[theme.label], linked))
     return None
