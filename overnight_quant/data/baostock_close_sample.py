@@ -7,6 +7,7 @@ ENTRY_STARTED = time.perf_counter()
 
 import argparse
 import contextlib
+import csv
 import ctypes
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -79,6 +80,34 @@ DAIRY_CONTRACT = {
 }
 
 
+SIX_VERSION = "baostock_research_six_close_sample_v4"
+# Source identities and the separate, reviewed security mappings, in dispatch order.
+SIX_IDENTITIES = (
+    ("机器人", 17, "603169", "兰石重装", "added", "sh.603169", "上海证券交易所", "兰州兰石重型装备股份有限公司"),
+    ("机器人", 33, "002645", "华宏科技", "retained", "sz.002645", "深圳证券交易所", "江苏华宏科技股份有限公司"),
+    ("机器人", 33, "003036", "泰坦股份", "added", "sz.003036", "深圳证券交易所", "浙江泰坦股份有限公司"),
+    ("机器人", 33, "301053", "远信工业", "added", "sz.301053", "深圳证券交易所", "远信工业股份有限公司"),
+    ("量子科技", 17, "600120", "浙江东方", "retained", "sh.600120", "上海证券交易所", "浙江东方控股集团股份有限公司"),
+    ("量子科技", 33, "000555", "神州信息", "added", "sz.000555", "深圳证券交易所", "神州数码信息服务集团股份有限公司"),
+)
+SIX_CONTRACT = {
+    **CONTRACT, "schema": SIX_VERSION, "codes": [row[5] for row in SIX_IDENTITIES],
+    "research_pool_sha256": "d45b1e21d4853504bba624f25218e7a30a4d25445f850e37a9f796f4e8a255f1",
+    "source_review_sha256": "c441250e11b3a3e757ad209dcdd251f7ef61a91d99499e71dc4dc79e4f7ccc2c",
+    "identity_sha256": "964c9c4dcd480c495b435bb1cf6777a88a279904e1fcc24ded2db33552a9cf51",
+    "identity_table_sha256": "b4ba189ddf57a73c864771473dd975e75af3ecc4b40cacf972caa39ece93831e",
+    "design_sha256": "91a6da12419b41aacaaab14e8f35ec55933fdb420bd248dc6af9e796079964a0",
+    "identity_index_sha256": "bacdd21d48f3a117ccf2ed15616370c295dbff35682b37dc9869d4456dffeeca",
+    "evidence_sha": "55683d9b977627842c720f3ffc1c59d17931c573",
+    "calendar_rule": "LAST_21_THROUGH_FIXED_CUTOFF_INCLUDING_BOTH_COMPARISON_DATES",
+    "calendar_start": "2026-08-31", "cutoff": "2026-12-28",
+    "comparison_dates": ["2026-12-25", "2026-12-28"],
+    "endpoints_per_code": 21, "tradestatus_semantics": "UNKNOWN",
+    "max_sdk_calls": 9, "max_sdk_messages": 9,
+}
+FIXED_WINDOWS = (DAIRY_VERSION, SIX_VERSION)
+
+
 def _contract(version):
     if version == VERSION:
         return CONTRACT
@@ -86,6 +115,8 @@ def _contract(version):
         return QUANTUM_CONTRACT
     if version == DAIRY_VERSION:
         return DAIRY_CONTRACT
+    if version == SIX_VERSION:
+        return SIX_CONTRACT
     raise ValueError("unknown_close_sample_contract")
 
 
@@ -278,11 +309,124 @@ def _dairy_evidence(paths, archive=None):
     _dairy_disclosures(a3, identity, dates, archive)
 
 
+def _six_files(folder, contract):
+    # The signed-off index covers the receipts and panels not individually hashed in identity.json.
+    raw = _local_path(folder / "index.csv").read_bytes()
+    _require(sha256(raw).hexdigest() == contract["identity_index_sha256"], "identity_index_mismatch")
+    files = {}
+    for item in csv.DictReader(raw.decode("utf-8-sig").splitlines()):
+        name = item["path"].replace("\\", "/")
+        if not name.startswith(("official/", "receipts/", "panels/")):
+            continue
+        _require(re.fullmatch(r"(official|receipts|panels)/[\w.-]+", name) and name not in files,
+                 "identity_file_path_invalid")
+        data = _local_path(folder / name).read_bytes()
+        digest = sha256(data).hexdigest()
+        _require(len(data) == int(item["bytes"]) and digest == item["sha256"].lower(),
+                 "identity_file_mismatch")
+        files[name] = (digest, data)
+    return files
+
+
+def _six_disclosures(files, entry):
+    code, name, org = entry["code"], entry["name"], entry["cninfo_org_id"]
+    documents = set()
+    locators = 0
+    for ref in entry["catalog_files"] + entry["evidence"]:
+        n = ref["request_number"]
+        receipt = f"receipts/{n:02}.json"
+        proof = json.loads(files[receipt][1])
+        digest, data = files[ref["local"]]
+        _require(ref["local"] == "official/" + proof["file"] and proof["file"].startswith(code + "-")
+                 and digest == ref["sha256"] == proof["sha256"] and proof["bytes"] == len(data)
+                 and (proof["n"], proof["code"], proof["status"]) == (n, code, 200),
+                 "identity_receipt_mismatch")
+        if "role" not in ref:
+            _require(ref["receipt"] == receipt, "catalog_receipt_mismatch")
+            catalog = json.loads(data)
+            if proof["kind"] == "locator":
+                locators += 1
+                _require([(i["code"], i["zwjc"], i["orgId"]) for i in catalog] == [(code, name, org)],
+                         "issuer_locator_mismatch")
+            else:
+                _require(proof["kind"].startswith("period"), "issuer_catalog_mismatch")
+                for row in catalog["announcements"]:
+                    _require((row["secCode"], row["secName"], row["orgId"]) == (code, name, org),
+                             "issuer_catalog_mismatch")
+                    documents.add("https://static.cninfo.com.cn/" + row["adjunctUrl"])
+        else:
+            _require(ref["issuer_code"] == code and ref["role"] == proof["kind"]
+                     and ref["url"] == proof["url"] and ref["url"] in documents
+                     and ref["identity_pages"] and all(1 <= p <= ref["pdf_pages"] for p in ref["identity_pages"]),
+                     "issuer_disclosure_mismatch")
+            if ref["role"] == "half":
+                panel = f"panels/{code}.png"
+                _require(ref["exchange_page"] in ref["identity_pages"] and ref["rendered_table"] == panel
+                         and panel in files, "exchange_proof_mismatch")
+    _require(locators == 1 and len(documents) == entry["catalog_entries"]
+             and {"half", "late"} <= {doc["role"] for doc in entry["evidence"]}, "issuer_proof_incomplete")
+
+
+def _six_evidence(paths):
+    contract = SIX_CONTRACT
+    _require(set(paths) == {"pool", "a0", "a1"}, "six_evidence_paths_required")
+    folder, a0, a1 = (_local_path(paths[k], directory=True) for k in ("pool", "a0", "a1"))
+    pool = _read(folder / "pools.json", contract["research_pool_sha256"])
+    review = _read(a0 / "six-source-check.json", contract["source_review_sha256"])
+    identity = _read(a1 / "identity.json", contract["identity_sha256"])
+    _require(_sha(a1 / "身份核对与证据表.md") == contract["identity_table_sha256"]
+             and _sha(a1 / "WP4-B2-B.md") == contract["design_sha256"], "six_document_mismatch")
+    _require(review["baseline"] == identity["installed_sha"] == contract["evidence_sha"]
+             and review["pool_sha256"] == identity["frozen_pool_sha256"] == contract["research_pool_sha256"]
+             and identity["source_review_sha256"] == contract["source_review_sha256"]
+             and pool["ledger"] == identity["ledger_sha256"] == review["ledger_sha256"],
+             "six_evidence_link_mismatch")
+    days = ["2026-12-16", *contract["comparison_dates"]]
+    samples = review["samples"]
+    _require(samples == identity["source_samples"] and [s["date"] for s in samples] == pool["dates"] == days
+             and [s["index_sha256"] for s in samples] == pool["anchors"]
+             and len({s["batch"] for s in samples}) == len(set(pool["anchors"])) == 3,
+             "six_sample_mismatch")
+    _require(review["real_dispatch_authorized"] is False and identity["schema"] == "wp4b2_a1_static_identity_v1"
+             and identity["authorization"] == "NOT_AUTHORIZED_FOR_PRICES"
+             and identity["calendar_verified"] is False and identity["endpoint_dates"] is None
+             and identity["price_interval_requested"] == contract["comparison_dates"]
+             and identity["ths_market_enum"] == identity["trade_status"] == "UNKNOWN", "six_scope_mismatch")
+    expected = {}
+    for theme, market, code, name, *_ in SIX_IDENTITIES:
+        expected.setdefault(theme, []).append([market, code, name])
+    _require(pool["priority"] == expected, "six_pool_mismatch")
+    files = _six_files(a1, contract)
+    for fixed, source, entry in zip(SIX_IDENTITIES, review["members"], identity["members"], strict=True):
+        key = [source["market_raw"], source["code_raw"], source["name_raw"]]
+        actual = (source["theme"], *key, source["relation"], source["candidate"], entry["exchange"], entry["company"])
+        _require(actual == fixed and type(key[0]) is int and entry["source"] == key
+                 and (entry["theme"], entry["code"], entry["name"], entry["relation"], entry["identity"])
+                 == (fixed[0], fixed[2], fixed[3], fixed[4], fixed[5]), "six_identity_mismatch")
+        rows = source["source_rows"]
+        active = days[1:] if fixed[4] == "retained" else days[2:]
+        _require(set(rows) == set(days) and [d for d in days if rows[d]] == entry["source_days"] == active,
+                 "six_relation_mismatch")
+        for s in samples:
+            for row in rows[s["date"]]:
+                _require(0 <= row["row0"] < s["rows"] and fixed[0] in row["reason"].split("+")
+                         and re.fullmatch("[a-f0-9]{64}", row["record_id"]), "six_attribution_mismatch")
+        # Cover the entire permitted calendar, thus every possible returned endpoint.
+        _require(entry["status"] == "VERIFIED" and entry["scope"] == "STATIC_IDENTITY_ONLY"
+                 and entry["name_change_effective_date"] is None
+                 and entry["change_assessment"] == "NO_TARGET_IDENTITY_CHANGE_IDENTIFIED_IN_REVIEWED_SCOPE"
+                 and entry["supported_calendar_span"] == [contract["calendar_start"], contract["cutoff"]],
+                 "six_identity_period_insufficient")
+        _six_disclosures(files, entry)
+
+
 def _validate(plan, *, archive=None):
     contract = _contract(plan.get("schema"))
     extra = {"run_date", "window_start", "window_end", "output", "approved_sha",
              "identity_status", "scope", "sdk_wheel"}
-    if contract is DAIRY_CONTRACT:
+    if contract is SIX_CONTRACT:
+        _require(archive is None, "six_unregistered_archive")
+    if contract["schema"] in FIXED_WINDOWS:
         extra.add("evidence_dirs")
     _require(set(plan) == set(contract) | extra, "invalid_plan_fields")
     _require(all(type(plan[k]) is type(v) and plan[k] == v for k, v in contract.items()),
@@ -299,13 +443,16 @@ def _validate(plan, *, archive=None):
     _require(all(_attributes(p / ".git") is None for p in location.parents),
              "output_must_be_outside_repository")
     _require(re.fullmatch("[a-f0-9]{40}", plan["approved_sha"]), "plan_code_invalid")
-    size = {VERSION: "five", QUANTUM_VERSION: "four", DAIRY_VERSION: "three"}[plan["schema"]]
+    size = {VERSION: "five", QUANTUM_VERSION: "four", DAIRY_VERSION: "three", SIX_VERSION: "six"}[plan["schema"]]
     _require(plan["identity_status"] == dict.fromkeys(contract["codes"], "SUPPORTED_STATIC"),
              f"{size}_identities_required")
     _require(plan["scope"] in ("TEST_ONLY", "LIMITED_LIVE"), "plan_scope_invalid")
-    if contract is DAIRY_CONTRACT:
+    if contract["schema"] in FIXED_WINDOWS:
         _require(day > _day(contract["cutoff"]), "run_must_follow_cutoff")
         _require(plan["approved_sha"] != contract["evidence_sha"], "historical_sha_not_executable")
+    if contract is SIX_CONTRACT:
+        _six_evidence(plan["evidence_dirs"])
+    elif contract is DAIRY_CONTRACT:
         _dairy_evidence(plan["evidence_dirs"], archive)
     if plan["scope"] == "LIMITED_LIVE":
         digest = archive.digest if archive else _sha
@@ -339,7 +486,7 @@ def _approval(plan, plan_sha, path, anchor):
 
 
 def _calendar_parameters(plan):
-    if plan["schema"] == DAIRY_VERSION:
+    if plan["schema"] in FIXED_WINDOWS:
         return {"start_date": plan["calendar_start"], "end_date": plan["cutoff"]}
     day = _day(plan["run_date"])
     return {"start_date": str(day - timedelta(days=120)), "end_date": str(day - timedelta(days=1))}
@@ -363,6 +510,9 @@ def _sessions(value, plan):
     if plan["schema"] == DAIRY_VERSION:
         _require([d for d, _ in rows] == sorted(expected) and sessions[-3:] == plan["last_three"],
                  "calendar_order_or_fixed_tail_mismatch")
+    if plan["schema"] == SIX_VERSION:
+        _require([d for d, _ in rows] == sorted(expected) and sessions[-1] == plan["cutoff"]
+                 and set(plan["comparison_dates"]) <= set(sessions[-21:]), "six_calendar_endpoints_mismatch")
     return sessions[-21:]
 
 
@@ -481,9 +631,13 @@ def _fixture(value, gate):
     return dict.fromkeys(("login", "calendar", "daily", "logout"), call), lambda: None
 
 
-def _capture(root, task, io_factory, *, write=seal):
+def _capture(root, task, io_factory, *, write=seal, intent_sha=None):
     gate = Dispatch(root, task)
     plan = task["plan"]
+    binding = {}
+    if plan["schema"] == SIX_VERSION:
+        _require(intent_sha and re.fullmatch("[a-f0-9]{64}", intent_sha), "six_intent_anchor_required")
+        binding["intent_sha256"] = intent_sha
     errors, sessions = [], None
     logged_in = False
     close = lambda: None
@@ -506,7 +660,7 @@ def _capture(root, task, io_factory, *, write=seal):
             logged_in = True
         # Do not call ResultData.next/get_row_data: a full page can issue another request.
         write(root / f"{stage}-return.json",
-              {**returned, "parameters": params, "representation": "SDK_RETURNED_UNMODIFIED",
+              {**returned, **binding, "parameters": params, "representation": "SDK_RETURNED_UNMODIFIED",
                "clock": time.perf_counter(), "at": _now().isoformat()})
         gate.ready()
         _require(stage != "login" or ("connection", stage) in gate.seen,
@@ -523,7 +677,7 @@ def _capture(root, task, io_factory, *, write=seal):
         sessions = _sessions(invoke("calendar", io["calendar"], _calendar_parameters(plan)), plan)
         for code in _contract(plan["schema"])["codes"]:
             response = invoke(code, io["daily"], _daily_parameters(code, sessions))
-            _check_daily(response, code, sessions, ordered=plan["schema"] == DAIRY_VERSION)
+            _check_daily(response, code, sessions, ordered=plan["schema"] in FIXED_WINDOWS)
     except Exception as exc:
         errors.append(f"{gate.stage or 'prepare'}:{type(exc).__name__}:{exc}")
     finally:
@@ -566,7 +720,7 @@ def _worker(task):
         return factory(gate)
 
     with contextlib.redirect_stdout(sys.stderr):
-        _capture(root, intent, setup)
+        _capture(root, intent, setup, intent_sha=task["intent_sha256"])
     return {"ok": True}  # Transport success only; outcome is in the sealed worker record.
 
 
@@ -586,7 +740,7 @@ def _replay(root, intent, report, archive=None):
     _require(all(plan.get(k) == v and type(plan[k]) is type(v) for k, v in contract.items()),
              "replay_plan_mismatch")
     _require(plan["identity_status"] == dict.fromkeys(codes, "SUPPORTED_STATIC"), "replay_identity_unproven")
-    if contract is DAIRY_CONTRACT:
+    if contract["schema"] in FIXED_WINDOWS:
         _require(_validate(plan, archive=archive) == root, "replay_output_mismatch")
         live = plan["scope"] == "LIMITED_LIVE"
         auth, fixture = intent["approval_sha256"], intent["fixture_sha256"]
@@ -607,11 +761,17 @@ def _replay(root, intent, report, archive=None):
              worker["observed_messages"] == contract["max_sdk_messages"] and worker["observed_connections"] == 1,
              "incomplete_or_failed_execution")
     finished = _clock(worker["clock"], start, work)
-    if contract is DAIRY_CONTRACT:
+    if contract is SIX_CONTRACT:
+        _require(process["returncode"] == 0 and process["cleanup_budget_exhausted"] is False
+                 and process["stdout_eof"] is True and process["stderr_eof"] is True
+                 and report["counts"]["durable_pre_dispatch_marks"] ==
+                 {"call": len(messages), "message": len(messages), "connection": 1},
+                 "six_process_or_marks_mismatch")
+    if contract["schema"] in FIXED_WINDOWS:
         _require(worker["calls_by_stage"] == dict.fromkeys(messages, 1)
                  and all(report["counts"][k] == worker[k] for k in
                          ("logical_calls", "observed_messages", "observed_connections")),
-                 "dairy_dispatch_counts_mismatch")
+                 "dairy_dispatch_counts_mismatch" if contract is DAIRY_CONTRACT else "six_dispatch_counts_mismatch")
     sessions = None
     previous = start
     required = {"intent.json", "worker-result.json", "login-connection.json"}
@@ -620,6 +780,8 @@ def _replay(root, intent, report, archive=None):
         _require(set(names) <= set(report["files"]), "missing_stage_evidence")
         required.update(names)
         call, message, returned = (read(root / name) for name in names)
+        if contract is SIX_CONTRACT:
+            _require(returned["intent_sha256"] == report["files"]["intent.json"], "six_return_batch_mismatch")
         dispatch_start = _clock(call["clock"], previous, work)
         if stage == "login":
             _require("login-connection.json" in report["files"], "missing_connection_evidence")
@@ -640,7 +802,7 @@ def _replay(root, intent, report, archive=None):
         if stage == "calendar":
             sessions = _sessions(returned, plan)
         elif stage in codes:
-            _check_daily(returned, stage, sessions, ordered=contract is DAIRY_CONTRACT)
+            _check_daily(returned, stage, sessions, ordered=contract["schema"] in FIXED_WINDOWS)
     _require(set(report["files"]) == required, "unexpected_stage_evidence")
     return sessions
 
@@ -751,7 +913,7 @@ def main(argv=None):
     parser.add_argument("--approval-sha")
     parser.add_argument("--output")
     parser.add_argument("--confirmation-sha")
-    parser.add_argument("--contract", choices=(VERSION, QUANTUM_VERSION, DAIRY_VERSION),
+    parser.add_argument("--contract", choices=(VERSION, QUANTUM_VERSION, DAIRY_VERSION, SIX_VERSION),
                         help="Contract to describe; execution is bound by the plan schema.")
     args = parser.parse_args(argv)
     try:

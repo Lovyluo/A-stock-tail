@@ -1,5 +1,7 @@
 """Fixture-only regressions; the archived wheel is never loaded."""
+import csv
 from datetime import timedelta
+from fractions import Fraction
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -21,10 +23,14 @@ def _example(tmp_path, contract):
             "window_end": now.replace(hour=23, minute=59, second=59, microsecond=999999).isoformat(),
             "output": str(tmp_path / "unused"), "scope": "TEST_ONLY", "sdk_wheel": None,
             "approved_sha": "a" * 40, "identity_status": dict.fromkeys(codes, "SUPPORTED_STATIC")}
-    start = (sample._day(contract["calendar_start"]) if contract["schema"] == sample.DAIRY_VERSION
+    start = (sample._day(contract["calendar_start"]) if contract["schema"] in sample.FIXED_WINDOWS
              else now.date() - timedelta(days=120))
-    calendar = [[str(start + timedelta(days=i)), "1" if (start + timedelta(days=i)).weekday() < 5 else "0"]
-                for i in range(120)]
+    if contract["schema"] == sample.SIX_VERSION:
+        # Artificial flags deliberately include two sessions between the comparison dates.
+        calendar = [[str(start + timedelta(days=i)), str(int(i % 5 != 0))] for i in range(120)]
+    else:
+        calendar = [[str(start + timedelta(days=i)), "1" if (start + timedelta(days=i)).weekday() < 5 else "0"]
+                    for i in range(120)]
     dates = [d for d, flag in calendar if flag == "1"][-21:]
     steps = {
         stage: {"events": (["connect"] if stage == "login" else []) + [message],
@@ -493,32 +499,40 @@ def _test_only_evidence(root):
             "identity_sha256": _write(root / "identity.json", identity)}
 
 
-@pytest.fixture
-def dairy(tmp_path, monkeypatch):
+def _fixed_fixture(tmp_path, monkeypatch, attribute, anchors, folders):
     # Pin only fixture wall time and synthetic file hashes in the two test processes.
     # The real bounded worker, monotonic clock, evidence checks and SDK denial remain active.
-    anchors = _test_only_evidence(tmp_path)
     now = "2027-01-15T12:00:00+08:00"
     monkeypatch.setattr(sample, "_now", lambda: sample._stamp(now))
-    monkeypatch.setattr(sample, "DAIRY_CONTRACT", {**sample.DAIRY_CONTRACT, **anchors})
+    contract = {**getattr(sample, attribute), **anchors}
+    monkeypatch.setattr(sample, attribute, contract)
     runner = sample.run_probe_worker_process
 
     def run_fixture(task, *args, **kwargs):
         assert task["fixture"] and not task["approval"]
         code = ("from overnight_quant.data import baostock_close_sample as m\n"
-                f"m.DAIRY_CONTRACT.update({anchors!r})\n"
+                f"m.{attribute}.update({anchors!r})\n"
                 f"m._now = lambda: m._stamp({now!r})\n"
                 "raise SystemExit(m.main(['_worker']))")
         return runner(task, *args, **{**kwargs, "worker_command": [sys.executable, "-B", "-c", code]})
 
     monkeypatch.setattr(sample, "run_probe_worker_process", run_fixture)
-    plan, fixture, dates = _example(tmp_path, sample.DAIRY_CONTRACT)
-    plan["evidence_dirs"] = dict.fromkeys(("a1", "a2", "a3"), str(tmp_path))
+    plan, fixture, dates = _example(tmp_path, contract)
+    plan["evidence_dirs"] = dict.fromkeys(folders, str(tmp_path))
     return plan, fixture, dates
 
 
+@pytest.fixture
+def dairy(tmp_path, monkeypatch):
+    return _fixed_fixture(tmp_path, monkeypatch, "DAIRY_CONTRACT", _test_only_evidence(tmp_path), ("a1", "a2", "a3"))
+
+
 def _run_dairy(dairy):
-    plan, fixture, _ = dairy
+    return _run_fixed(dairy)
+
+
+def _run_fixed(example):
+    plan, fixture, _ = example
     root = Path(plan["output"])
     plan_sha = _write(root.parent / "plan.json", plan)
     path = root.parent / "fixture.json"
@@ -714,6 +728,307 @@ def test_dairy_replay_cannot_certify_invalid_evidence(dairy, bad):
             else:
                 returned["rows"][-1][1] = "0"
             report["files"][name] = _write(root / name, returned)
+        confirmation["report_sha256"] = _write(root / "report.json", report)
+        anchor = _write(path, confirmation)
+    with pytest.raises((ValueError, OSError)):
+        sample.verify(root, anchor)
+
+
+def _six_test_evidence(root):
+    """Synthetic local chain only; no real PDFs, receipts, authorizations or data."""
+    contract = sample.SIX_CONTRACT
+    days = ["2026-12-16", *contract["comparison_dates"]]
+    samples = [dict(date=d, batch=f"TEST_ONLY-{i}", rows=6, index_sha256=str(i) * 64)
+               for i, d in enumerate(days)]
+    pool = dict(dates=days, anchors=[s["index_sha256"] for s in samples], ledger="e" * 64, priority={})
+    sources, entries, index = [], [], []
+    for subdir in ("official", "receipts", "panels"):
+        (root / subdir).mkdir()
+
+    def indexed(path, payload):
+        digest = _write(root / path, payload)
+        index.append([path, (root / path).stat().st_size, digest])
+        return digest
+
+    for i, (theme, market, code, name, relation, security, exchange, company) in enumerate(sample.SIX_IDENTITIES):
+        key = [market, code, name]
+        pool["priority"].setdefault(theme, []).append(key)
+        active = days[1:] if relation == "retained" else days[2:]
+        row = dict(row0=i, reason=theme, record_id=str(i) * 64)
+        sources.append(dict(theme=theme, market_raw=market, code_raw=code, name_raw=name,
+                            candidate=security, relation=relation,
+                            source_rows={d: [row] if d in active else [] for d in days}))
+        org = "TEST_ONLY-" + code
+        catalog, docs = [], []
+        links = [dict(secCode=code, secName=name, orgId=org, adjunctUrl=f"TEST_ONLY/{code}-{kind}")
+                 for kind in ("half", "late")]
+        payloads = [[dict(code=code, zwjc=name, orgId=org)], dict(announcements=links), "TEST_ONLY", "TEST_ONLY"]
+        for j, kind in enumerate(("locator", "period", "half", "late")):
+            n = 4 * i + j + 1
+            path, receipt = f"official/{code}-{kind}.json", f"receipts/{n:02}.json"
+            digest = indexed(path, payloads[j])
+            ref = dict(local=path, sha256=digest, request_number=n)
+            url = f"https://static.cninfo.com.cn/TEST_ONLY/{code}-{kind}"
+            indexed(receipt, dict(n=n, file=Path(path).name, code=code, status=200, kind=kind,
+                                  sha256=digest, bytes=(root / path).stat().st_size, url=url))
+            if j < 2:
+                catalog.append(dict(ref, receipt=receipt))
+            else:
+                docs.append(dict(ref, issuer_code=code, role=kind, url=url, identity_pages=[1], pdf_pages=1))
+        panel = f"panels/{code}.png"
+        indexed(panel, "TEST_ONLY")
+        docs[0].update(exchange_page=1, rendered_table=panel)
+        entries.append(dict(theme=theme, source=key, relation=relation, source_days=active, identity=security,
+                            exchange=exchange, company=company, code=code, name=name, cninfo_org_id=org,
+                            scope="STATIC_IDENTITY_ONLY", status="VERIFIED", name_change_effective_date=None,
+                            change_assessment="NO_TARGET_IDENTITY_CHANGE_IDENTIFIED_IN_REVIEWED_SCOPE",
+                            supported_calendar_span=["2026-08-31", "2026-12-28"], catalog_entries=2,
+                            catalog_files=catalog, evidence=docs))
+    with (root / "index.csv").open("w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows([["path", "bytes", "sha256"], *index])
+    pool_sha = _write(root / "pools.json", pool)
+    review_sha = _write(root / "six-source-check.json", dict(
+        baseline=contract["evidence_sha"], pool_sha256=pool_sha, ledger_sha256=pool["ledger"],
+        samples=samples, real_dispatch_authorized=False, members=sources))
+    identity = dict(schema="wp4b2_a1_static_identity_v1", installed_sha=contract["evidence_sha"],
+                    frozen_pool_sha256=pool_sha, source_review_sha256=review_sha, ledger_sha256=pool["ledger"],
+                    source_samples=samples, authorization="NOT_AUTHORIZED_FOR_PRICES", calendar_verified=False,
+                    endpoint_dates=None, price_interval_requested=days[1:], ths_market_enum="UNKNOWN",
+                    trade_status="UNKNOWN", members=entries)
+    return dict(research_pool_sha256=pool_sha, source_review_sha256=review_sha,
+                identity_sha256=_write(root / "identity.json", identity),
+                identity_table_sha256=_write(root / "身份核对与证据表.md", "TEST_ONLY table"),
+                design_sha256=_write(root / "WP4-B2-B.md", "TEST_ONLY design"),
+                identity_index_sha256=sample._sha(root / "index.csv"))
+
+
+@pytest.fixture
+def six(tmp_path, monkeypatch):
+    return _fixed_fixture(tmp_path, monkeypatch, "SIX_CONTRACT", _six_test_evidence(tmp_path), ("pool", "a0", "a1"))
+
+
+def test_six_describe_and_no_permission(six, monkeypatch, tmp_path):
+    rc, description = _cli("describe", "--contract", sample.SIX_VERSION)
+    assert rc == description["logical_calls"] == 0 and description["status"] == "NOT_AUTHORIZED"
+    assert description["codes"] == ["sh.603169", "sz.002645", "sz.003036", "sz.301053", "sh.600120", "sz.000555"]
+    assert description["tradestatus_semantics"] == "UNKNOWN"
+    monkeypatch.setattr(sample, "run_probe_worker_process", lambda *a, **kw: pytest.fail("worker started"))
+    plan = six[0]
+    with pytest.raises(ValueError, match="separate_approval_required"):
+        sample.execute(plan, "0" * 64)
+    with pytest.raises(ValueError, match="separate_user_approval_required"):
+        sample._approval(plan, "0" * 64, None, None)
+    other = tmp_path / "wrong-contract.json"
+    with pytest.raises(ValueError, match="approval_scope_mismatch"):
+        sample._approval(plan, "0" * 64, other, _write(other, {"schema": sample.DAIRY_VERSION}))
+    assert not Path(plan["output"]).exists()
+
+
+def test_six_bounded_replay_and_independent_pools(six):
+    from overnight_quant.data import theme_price_strength as price
+
+    plan, fixture, dates = six
+    assert sample._calendar_parameters(plan) == {"start_date": "2026-08-31", "end_date": "2026-12-28"}
+    assert len(dates) == 21 and dates[-4] == "2026-12-25" and dates[-1] == "2026-12-28"
+    for code, end in zip(plan["codes"], ("102", "102", "99", "100", "101", "101"), strict=True):
+        rows = fixture["steps"][code]["returned"]["rows"]
+        rows[-4][2], rows[-1][2], rows[-1][4] = "100", end, "0"
+    root, result = _run_fixed(six)
+    assert result["status"] == "COMPLETE" and result["cleanup_complete"] is True
+    assert result["scope"] == "TEST_ONLY" and result["trading_dates"] == dates
+    assert [result["counts"][key] for key in ("logical_calls", "observed_messages", "observed_connections")] == [9, 9, 1]
+    batch = result["confirmation_sha256"]
+    points = {}
+    for code in plan["codes"]:
+        data = sample._read(root / f"{code}-return.json")
+        assert data["rows"] == fixture["steps"][code]["returned"]["rows"]
+        points[code] = [dict(zip(data["fields"], row), source="BaoStock", batch=batch, frequency="d")
+                        for row in data["rows"]]
+    assert sum(map(len, points.values())) == 126
+    assert sample._read(root / "sz.000555-return.json")["intent_sha256"] == sample._sha(root / "intent.json")
+    for label, expected in (("机器人", [1, 1, 4, 3]), ("量子科技", [1, 1])):
+        group = [r for r in sample.SIX_IDENTITIES if r[0] == label]
+        identities = {r[5]: r[1:4] for r in group}
+        scope = price.Pool(label, tuple(plan["comparison_dates"]),
+                           frozenset(r[1:4] for r in group if r[4] == "retained"),
+                           frozenset(identities.values()), "提及范围扩大")
+        subset = [row for c in identities for row in points[c] if row["date"] in scope.dates]
+        interval = price.observe(scope, identities, subset, batch=batch)
+        legs = [interval.ranks[key] for key in identities.values()]
+        assert [leg.position for leg in legs] == expected
+        assert legs[0].tied and legs[1].tied
+        assert interval.midpoint == Fraction(1)
+        if label == "机器人":
+            assert interval.distribution == (2, 1, 1) and interval.breadth == Fraction(1, 2)
+        else:
+            assert all(leg.gap == 0 for leg in legs) and interval.distribution == (2, 0, 0)
+        with pytest.raises(ValueError, match="incompatible_endpoint"):
+            price.observe(scope, identities, [dict(subset[0], batch="other"), *subset[1:]], batch=batch)
+    (root.parent / "receipts/01.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="execution_and_replay_disagree"):
+        sample.verify(root, batch)
+
+
+@pytest.mark.parametrize("bad", ["missing", "extra", "duplicate", "order", "wrong", "digest", "v3",
+                                 "cutoff", "run_date", "baseline", "budget"])
+def test_six_frozen_plan(six, bad):
+    plan = six[0]
+    codes = list(plan["codes"])
+    if bad == "missing":
+        codes.pop()
+    elif bad == "extra":
+        codes.append("sh.600127")
+    elif bad == "duplicate":
+        codes[0] = codes[1]
+    elif bad == "order":
+        codes.reverse()
+    elif bad == "wrong":
+        codes[0] = "sz.603169"
+    elif bad == "digest":
+        plan["identity_sha256"] = "0" * 64
+    elif bad == "v3":
+        plan["schema"] = sample.DAIRY_VERSION
+    elif bad == "cutoff":
+        plan["cutoff"] = "2026-12-25"
+    elif bad == "run_date":
+        for key in ("run_date", "window_start", "window_end"):
+            plan[key] = plan[key].replace("2027-01-15", plan["cutoff"])
+    elif bad == "baseline":
+        plan["approved_sha"] = plan["evidence_sha"]
+    else:
+        plan["max_sdk_messages"] += 1
+    with pytest.raises(ValueError, match="plan_|run_must_follow|historical_sha"):
+        sample._validate(dict(plan, codes=codes, identity_status=dict.fromkeys(codes, "SUPPORTED_STATIC")))
+
+
+@pytest.mark.parametrize("file", ["pools.json", "six-source-check.json", "identity.json", "身份核对与证据表.md",
+                                  "WP4-B2-B.md", "index.csv", "receipts/01.json", "official/603169-half.json",
+                                  "panels/603169.png"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_six_hash_chain(six, tmp_path, file, missing):
+    path = tmp_path / file
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"{}")
+    with pytest.raises((ValueError, OSError)):
+        sample._validate(six[0])
+
+
+@pytest.mark.parametrize("bad", ["batch", "source", "order", "issuer", "receipt", "range", "change", "role"])
+def test_six_cross_checks_inside_test_identity(six, tmp_path, bad):
+    path = tmp_path / "identity.json"
+    doc = sample._read(path)
+    first = doc["members"][0]
+    if bad == "batch":
+        doc["source_samples"][1]["batch"] = "other"
+    elif bad == "source":
+        first["source"][0] = 33
+    elif bad == "order":
+        doc["members"].reverse()
+    elif bad == "issuer":
+        first["company"] = "other"
+    elif bad == "receipt":
+        first["catalog_files"][0]["request_number"] += 1
+    elif bad == "range":
+        first["supported_calendar_span"][1] = "2026-12-27"
+    elif bad == "change":
+        first["name_change_effective_date"] = "2026-12-26"
+    else:
+        first["evidence"].pop()
+    # Only this test's independent fixture contract is changed, never the real anchors.
+    sample.SIX_CONTRACT["identity_sha256"] = six[0]["identity_sha256"] = _write(path, doc)
+    with pytest.raises(ValueError, match="six_|identity_|issuer_"):
+        sample._validate(six[0])
+
+
+@pytest.mark.parametrize("bad", ["missing", "order", "cutoff", "comparison", "flag", "short"])
+def test_six_stops_before_daily(six, bad):
+    rows = six[1]["steps"]["calendar"]["returned"]["rows"]
+    if bad == "missing":
+        rows.pop(0)
+    elif bad == "order":
+        rows.reverse()
+    elif bad == "short":
+        for row in rows[:-20]:
+            row[1] = "0"
+    elif bad == "flag":
+        rows[0][1] = "2"
+    else:
+        rows[-1 if bad == "cutoff" else -4][1] = "0"
+    root, result = _run_fixed(six)
+    assert result["status"] == "FAILED" and not (root / "sh.603169-call.json").exists()
+    assert sample._read(root / "calendar-return.json")["rows"] == rows
+
+
+@pytest.mark.parametrize("bad", ["code", "missing", "duplicate", "order", "old", "adjust", "page", "reconnect",
+                                 "-1", "0", "Infinity", "NaN", ""])
+def test_six_no_partial_results(six, bad):
+    step = six[1]["steps"]["sh.600120"]
+    rows = step["returned"]["rows"]
+    if bad == "code":
+        rows[0][1] = "sz.000555"
+    elif bad == "missing":
+        rows.pop()
+    elif bad == "duplicate":
+        rows[0] = rows[1]
+    elif bad == "order":
+        rows.reverse()
+    elif bad == "old":
+        rows[-1][0] = "2026-12-09"
+    elif bad == "adjust":
+        rows[0][3] = "3"
+    elif bad in ("page", "reconnect"):
+        step["events"].append("95" if bad == "page" else "connect")
+    else:
+        rows[0][2] = bad
+    root, result = _run_fixed(six)
+    assert result["status"] == "FAILED" and "trading_dates" not in result
+    assert not (root / "sz.000555-call.json").exists()
+    assert result["counts"]["observed_connections"] == 1
+    if bad in ("page", "reconnect"):
+        assert result["counts"]["observed_messages"] == 7 and not (root / "logout-call.json").exists()
+    else:
+        assert sample._read(root / "sh.600120-return.json")["rows"] == rows
+
+
+@pytest.mark.parametrize("bad", ["missing", "corrupt", "changed_file", "hard", "work", "cleanup", "pipes",
+                                 "tree", "count", "retcode", "order", "calendar", "other_batch"])
+def test_six_replay_requires_full_confirmation(six, bad):
+    root, result = _run_fixed(six)
+    assert result["status"] == "COMPLETE"
+    path = root / "confirmation.json"
+    anchor = result["confirmation_sha256"]
+    confirmation = sample._read(path)
+    if bad == "missing":
+        path.unlink()
+    elif bad == "corrupt":
+        path.write_bytes(b"{}")
+    elif bad == "changed_file":
+        (root / "sz.000555-return.json").write_bytes(b"{}")
+    else:
+        report = sample._read(root / "report.json")
+        if bad == "hard":
+            confirmation["observed_clock"] = sample._read(root / "intent.json")["hard_deadline"]
+        elif bad == "work":
+            worker = sample._read(root / "worker-result.json")
+            worker["clock"] = sample._read(root / "intent.json")["work_deadline"]
+            report["files"]["worker-result.json"] = _write(root / "worker-result.json", worker)
+        elif bad == "count":
+            report["counts"]["observed_messages"] += 1
+        elif bad in ("order", "calendar", "other_batch"):
+            name = "calendar-return.json" if bad == "calendar" else "sh.603169-return.json"
+            data = sample._read(root / name)
+            if bad == "other_batch":
+                data["intent_sha256"] = "0" * 64
+            elif bad == "order":
+                data["rows"].reverse()
+            else:
+                data["rows"][-4][1] = "0"
+            report["files"][name] = _write(root / name, data)
+        else:
+            report["process"].update({"cleanup": {"cleanup_complete": None}, "pipes": {"stdout_eof": False},
+                                      "tree": {"tree_empty_observed": False}, "retcode": {"returncode": 1}}[bad])
         confirmation["report_sha256"] = _write(root / "report.json", report)
         anchor = _write(path, confirmation)
     with pytest.raises((ValueError, OSError)):
