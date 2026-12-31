@@ -832,7 +832,7 @@ def test_six_bounded_replay_and_independent_pools(six):
     assert len(dates) == 21 and dates[-4] == "2026-12-25" and dates[-1] == "2026-12-28"
     for code, end in zip(plan["codes"], ("102", "102", "99", "100", "101", "101"), strict=True):
         rows = fixture["steps"][code]["returned"]["rows"]
-        rows[-4][2], rows[-1][2], rows[-1][4] = "100", end, "0"
+        rows[-4][2], rows[-1][2], rows[-1][4] = "100.00", end, "0"
     root, result = _run_fixed(six)
     assert result["status"] == "COMPLETE" and result["cleanup_complete"] is True
     assert result["scope"] == "TEST_ONLY" and result["trading_dates"] == dates
@@ -990,6 +990,51 @@ def test_six_no_partial_results(six, bad):
         assert result["counts"]["observed_messages"] == 7 and not (root / "logout-call.json").exists()
     else:
         assert sample._read(root / "sh.600120-return.json")["rows"] == rows
+
+
+_NONCANONICAL_CLOSES = ("1_0", "1e1", "+10", " 10", "10 ", "10.", ".5", "１０")
+
+
+@pytest.mark.parametrize("code,index", [("sh.603169", -4), ("sh.600120", 0)])
+@pytest.mark.parametrize("raw", _NONCANONICAL_CLOSES)
+def test_six_rejects_raw_close_before_next_stock(six, code, index, raw):
+    plan, fixture, _ = six
+    rows = fixture["steps"][code]["returned"]["rows"]
+    rows[index][2] = raw
+    root, result = _run_fixed(six)
+    assert result["status"] == "FAILED" and "trading_dates" not in result
+    assert sample._read(root / f"{code}-return.json")["rows"] == rows
+    worker = sample._read(root / "worker-result.json")
+    assert worker["errors"] == [f"{code}:ValueError:daily_close_invalid"]
+    for later in plan["codes"][plan["codes"].index(code) + 1:]:
+        assert worker["calls_by_stage"][later] == 0 and not (root / f"{later}-call.json").exists()
+    assert worker["calls_by_stage"]["logout"] == 1 and result["cleanup_complete"] is True
+
+
+@pytest.mark.parametrize("code,index", [("sh.603169", 1), ("sh.600120", -1)])
+def test_six_replay_rechecks_raw_close_even_with_complete_dispatch(six, code, index):
+    root, result = _run_fixed(six)
+    assert result["status"] == "COMPLETE"
+    intent = sample._read(root / "intent.json")
+    report = sample._read(root / "report.json")
+    path = root / f"{code}-return.json"
+    data = sample._read(path)
+    # Exercise semantic replay itself, not merely detection of a changed file hash.
+    for raw in (*_NONCANONICAL_CLOSES, "0.00", "-1", "NaN", "Infinity"):
+        data["rows"][index][2] = raw
+        report["files"][path.name] = _write(path, data)
+        with pytest.raises(ValueError, match="^daily_close_invalid$"):
+            sample._replay(root, intent, report)
+
+
+@pytest.mark.parametrize("contract", [sample.CONTRACT, sample.QUANTUM_CONTRACT, sample.DAIRY_CONTRACT])
+def test_legacy_daily_preserves_decimal_syntax(tmp_path, contract):
+    plan, fixture, dates = _example(tmp_path, contract)
+    code = plan["codes"][0]
+    data = fixture["steps"][code]["returned"]
+    for row, raw in zip(data["rows"], _NONCANONICAL_CLOSES):
+        row[2] = raw
+    sample._check_daily(data, code, dates, schema=plan["schema"])
 
 
 @pytest.mark.parametrize("bad", ["missing", "corrupt", "changed_file", "hard", "work", "cleanup", "pipes",

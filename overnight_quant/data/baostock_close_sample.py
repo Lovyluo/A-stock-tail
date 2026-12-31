@@ -521,14 +521,17 @@ def _daily_parameters(code, sessions):
             "frequency": "d", "adjustflag": "2"}
 
 
-def _check_daily(value, code, sessions, *, ordered=False):
+def _check_daily(value, code, sessions, *, ordered=False, schema=None):
     _require(value["fields"] == FIELDS.split(","), "daily_fields_mismatch")
     rows = _strings(value["rows"], 5)
     _require(len(rows) == 21 and {r[0] for r in rows} == set(sessions), "daily_coverage_or_duplicate")
-    if ordered:
+    if ordered or schema in FIXED_WINDOWS:
         _require([r[0] for r in rows] == sessions, "daily_order_mismatch")
     for _, native_code, close, adjustflag, _ in rows:
         _require(native_code == code and adjustflag == "2", "daily_identity_or_adjustment")
+        if schema == SIX_VERSION:
+            # Match theme_price_strength.observe before Decimal accepts alternate spellings.
+            _require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", close), "daily_close_invalid")
         try:
             price = Decimal(close)
         except InvalidOperation:
@@ -677,7 +680,7 @@ def _capture(root, task, io_factory, *, write=seal, intent_sha=None):
         sessions = _sessions(invoke("calendar", io["calendar"], _calendar_parameters(plan)), plan)
         for code in _contract(plan["schema"])["codes"]:
             response = invoke(code, io["daily"], _daily_parameters(code, sessions))
-            _check_daily(response, code, sessions, ordered=plan["schema"] in FIXED_WINDOWS)
+            _check_daily(response, code, sessions, schema=plan["schema"])
     except Exception as exc:
         errors.append(f"{gate.stage or 'prepare'}:{type(exc).__name__}:{exc}")
     finally:
@@ -802,7 +805,7 @@ def _replay(root, intent, report, archive=None):
         if stage == "calendar":
             sessions = _sessions(returned, plan)
         elif stage in codes:
-            _check_daily(returned, stage, sessions, ordered=contract["schema"] in FIXED_WINDOWS)
+            _check_daily(returned, stage, sessions, schema=contract["schema"])
     _require(set(report["files"]) == required, "unexpected_stage_evidence")
     return sessions
 
