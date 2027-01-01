@@ -1,4 +1,5 @@
 """Pinned, read-only historical inputs. Never used for capture or publication writes."""
+import csv
 from hashlib import sha256
 import json
 from pathlib import Path, PureWindowsPath
@@ -107,6 +108,61 @@ class Archive:
     def files(self, directory):
         return {p.name: self.digest(p) for p in self.entries
                 if p.parent == directory and p.name not in ("report.json", "confirmation.json")}
+
+
+SIX_INDEX = "2a550bee7f7522ebb46bcad093ccb4fedb29d9a148af2e437fd010e1b710f0a3"
+SIX_CONFIRMATION = "beb068731c8609b73be51e3aa6c18200b73394d53d575f6e1b8183fc10e4ced7"
+SIX_BATCH = "six-20261228-01"
+
+
+class SixArchive(Archive):
+    """Separate sealed snapshot. Both catalogues describe files, never prices."""
+
+    def __init__(self, root):
+        self.root = _physical(root, True)
+        self.entries = {}
+        self.directories = set()
+        index = _physical(self.root / "index.csv").read_bytes()
+        if sha256(index).hexdigest() != SIX_INDEX:
+            raise ValueError("six_index_mismatch")
+        rows = {row["path"]: row for row in csv.DictReader(index.decode("utf-8-sig").splitlines())}
+        prefix = SIX_BATCH + "/"
+        intent = rows[prefix + "intent.json"]
+        plan = json.loads(self._blob(intent).decode("utf-8"), object_pairs_hook=_unique)["plan"]
+        self.batch = _logical(plan["output"])
+        if self.batch.name != SIX_BATCH or rows[prefix + "confirmation.json"]["sha256"] != SIX_CONFIRMATION:
+            raise ValueError("six_batch_mismatch")
+        for name, row in rows.items():
+            if name.startswith(prefix):
+                self._register(self.batch / name[len(prefix):], row)
+
+        dirs = {key: _logical(value) for key, value in plan["evidence_dirs"].items()}
+        allowed = {dirs["pool"] / "pools.json", dirs["a0"] / "six-source-check.json",
+                   _logical(plan["sdk_wheel"])}
+        external = self._blob(rows["external.csv"])
+        for row in csv.DictReader(external.decode("utf-8-sig").splitlines()):
+            path = _logical(row["path"])
+            if path in allowed or path.is_relative_to(dirs["a1"]):
+                self._register(path, row)
+
+    def _entry(self, row):
+        digest = row["sha256"]
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("invalid_six_digest")
+        return self.root / "history" / (digest + ".bin"), digest, int(row["bytes"])
+
+    def _blob(self, row):
+        file, digest, size = self._entry(row)
+        raw = _physical(file).read_bytes()
+        if len(raw) != size or sha256(raw).hexdigest() != digest:
+            raise ValueError("six_catalogue_changed")
+        return raw
+
+    def _register(self, path, row):
+        if path in self.entries:
+            raise ValueError("duplicate_six_reference")
+        self.entries[path] = self._entry(row)
+        self.directories.add(path.parent)
 
 
 # Set once by the desktop launcher, before Streamlit creates session threads.

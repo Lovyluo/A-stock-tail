@@ -51,6 +51,23 @@ def _points(value):
     return percent(value).removesuffix("%")
 
 
+def group_headline(segment):
+    up = segment.distribution[0]
+    return (f"固定 {len(segment.returns)} 股 · {up} 股上涨（{percent(100 * segment.breadth)}）"
+            f" · 中位数 {signed(segment.midpoint)} · 极差 {_points(segment.dispersion[2])} 个百分点")
+
+
+def relative_gap(value):
+    if not value:
+        return "等于中位数"
+    if _points(value) == "0.00":
+        direction = "略高" if value > 0 else "略低"
+        units, tail = divmod(abs(value.numerator) * 10**6, value.denominator)
+        units += 2 * tail >= value.denominator
+        return f"{direction} 0.{units:06d}" if units else direction
+    return signed(value)[:-1]
+
+
 def summary(st, segments, note):
     st.subheader("题材价格表现")
     st.write(note)
