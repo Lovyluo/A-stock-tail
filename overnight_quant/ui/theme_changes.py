@@ -8,7 +8,7 @@ import re
 import sqlite3
 
 from overnight_quant.data import theme_registry as registry
-from overnight_quant.data import theme_update
+from overnight_quant.data import six_close_research as six, theme_update
 from overnight_quant.data.market_calendar import CN_TZ
 from overnight_quant.data.theme_changes import load_group, member
 from overnight_quant.data.theme_strength import percent
@@ -16,6 +16,7 @@ from overnight_quant.data.theme_relative_strength import compare
 from overnight_quant.data.theme_price_strength import frozen_intervals, original_pair, pool
 from overnight_quant.ui import frozen_close_research as prices
 from overnight_quant.ui import theme_discovery
+from overnight_quant.ui import six_close_research as six_view
 from overnight_quant.ui import theme_price_strength as price_view
 from overnight_quant.ui import theme_relative_strength as relative
 from overnight_quant.ui.ths_history_clues import MULTI_DAY_BATCHES, _configured_batches, render_sample
@@ -271,9 +272,12 @@ class _Study:
     note: str = ""
     observations: dict | None = None
     segments: tuple = ()
+    group: six.Group | None = None
 
     @property
     def headline(self):
+        if self.group:
+            return price_view.group_headline(self.group.interval)
         if not self.data:
             return "价格材料核验失败"
         return ("末段 · " if len(self.segments) > 1 else "") + price_view.headline(self.segments[-1])
@@ -299,6 +303,18 @@ def _study(report, dates):
         return _Study(label)
 
 
+def _studies(report, dates, series):
+    if tuple(dates) != six.DAYS or series != six.SERIES or not os.environ.get(six.CONFIG):
+        legacy = _study(report, dates)
+        return {legacy.label: legacy} if legacy else {}
+    try:
+        groups = six.load(os.environ[six.CONFIG], report, series)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError):
+        # Both groups share one receipt. Never publish only the first valid group.
+        return {label: _Study(label) for label in six.LABELS}
+    return {label: _Study(label, group=group) for label, group in groups.items()}
+
+
 def _prices(st, theme, report, scope, days, linked, *, summarized=False):
     dates = [h["request_target_date"] for h in report.histories]
     if not linked or theme.label != linked.label:
@@ -306,6 +322,11 @@ def _prices(st, theme, report, scope, days, linked, *, summarized=False):
             price_view.unavailable(st, theme, dates)
         _detail(st, theme, report, days, without_prices=True, summarized=summarized)
         st.caption("价格研究 · 暂无可比材料")
+        return
+    if linked.group:
+        six_view.members(st, linked.group, theme, report, scope)
+        with st.expander("题材提及范围与成员变化"):
+            _detail(st, theme, report, days)
         return
     if not linked.data:
         st.info("独立价格材料未通过核对，已停止整组价格比较。以下仅展示来源归因。")
@@ -608,7 +629,7 @@ def _registered(st, path, discovery):
             theme_discovery.single_sample(st, histories[0])
         render_sample(st, histories[0], st.empty())
         return
-    _render_report(st, report, discovery, prefix=window_key + ":")
+    _render_report(st, report, discovery, prefix=window_key + ":", series=window[0].series)
 
 
 def render(st, *, discovery=False):
@@ -632,13 +653,13 @@ def render(st, *, discovery=False):
     _render_report(st, report, discovery)
 
 
-def _render_report(st, report, discovery, prefix=""):
+def _render_report(st, report, discovery, prefix="", series=None):
     dates = [h["request_target_date"] for h in report.histories]
     days = [d[5:] for d in dates]
     scope = prefix + ":".join(h["index_sha256"] for h in report.histories)
     st.html(_STYLE)
     _samples(st, report)
-    linked = _study(report, dates)
+    linked = _studies(report, dates, series)
     if discovery:
         theme = theme_discovery.pick(st, report, scope, linked)
         right = st
@@ -648,7 +669,7 @@ def _render_report(st, report, discovery, prefix=""):
         with left:
             theme = _picker(st, report, scope)
     if theme:
-        comparison = _prices(right, theme, report, scope, days, linked, summarized=discovery)
+        comparison = _prices(right, theme, report, scope, days, linked.get(theme.label), summarized=discovery)
         if comparison:
             relative.render(st, theme, report, scope, *comparison)
             with st.expander("题材提及范围与成员变化"):

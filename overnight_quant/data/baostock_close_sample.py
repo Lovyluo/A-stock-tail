@@ -309,9 +309,12 @@ def _dairy_evidence(paths, archive=None):
     _dairy_disclosures(a3, identity, dates, archive)
 
 
-def _six_files(folder, contract):
+def _six_files(folder, contract, archive=None):
     # The signed-off index covers the receipts and panels not individually hashed in identity.json.
-    raw = _local_path(folder / "index.csv").read_bytes()
+    def contents(path):
+        return archive.read(path) if archive is not None else _local_path(path).read_bytes()
+
+    raw = contents(folder / "index.csv")
     _require(sha256(raw).hexdigest() == contract["identity_index_sha256"], "identity_index_mismatch")
     files = {}
     for item in csv.DictReader(raw.decode("utf-8-sig").splitlines()):
@@ -320,7 +323,7 @@ def _six_files(folder, contract):
             continue
         _require(re.fullmatch(r"(official|receipts|panels)/[\w.-]+", name) and name not in files,
                  "identity_file_path_invalid")
-        data = _local_path(folder / name).read_bytes()
+        data = contents(folder / name)
         digest = sha256(data).hexdigest()
         _require(len(data) == int(item["bytes"]) and digest == item["sha256"].lower(),
                  "identity_file_mismatch")
@@ -367,15 +370,18 @@ def _six_disclosures(files, entry):
              and {"half", "late"} <= {doc["role"] for doc in entry["evidence"]}, "issuer_proof_incomplete")
 
 
-def _six_evidence(paths):
+def _six_evidence(paths, archive=None):
     contract = SIX_CONTRACT
     _require(set(paths) == {"pool", "a0", "a1"}, "six_evidence_paths_required")
-    folder, a0, a1 = (_local_path(paths[k], directory=True) for k in ("pool", "a0", "a1"))
-    pool = _read(folder / "pools.json", contract["research_pool_sha256"])
-    review = _read(a0 / "six-source-check.json", contract["source_review_sha256"])
-    identity = _read(a1 / "identity.json", contract["identity_sha256"])
-    _require(_sha(a1 / "身份核对与证据表.md") == contract["identity_table_sha256"]
-             and _sha(a1 / "WP4-B2-B.md") == contract["design_sha256"], "six_document_mismatch")
+    local = archive.path if archive else _local_path
+    read = archive.json if archive else _read
+    digest = archive.digest if archive else _sha
+    folder, a0, a1 = (local(paths[k], directory=True) for k in ("pool", "a0", "a1"))
+    pool = read(folder / "pools.json", contract["research_pool_sha256"])
+    review = read(a0 / "six-source-check.json", contract["source_review_sha256"])
+    identity = read(a1 / "identity.json", contract["identity_sha256"])
+    _require(digest(a1 / "身份核对与证据表.md") == contract["identity_table_sha256"]
+             and digest(a1 / "WP4-B2-B.md") == contract["design_sha256"], "six_document_mismatch")
     _require(review["baseline"] == identity["installed_sha"] == contract["evidence_sha"]
              and review["pool_sha256"] == identity["frozen_pool_sha256"] == contract["research_pool_sha256"]
              and identity["source_review_sha256"] == contract["source_review_sha256"]
@@ -396,7 +402,7 @@ def _six_evidence(paths):
     for theme, market, code, name, *_ in SIX_IDENTITIES:
         expected.setdefault(theme, []).append([market, code, name])
     _require(pool["priority"] == expected, "six_pool_mismatch")
-    files = _six_files(a1, contract)
+    files = _six_files(a1, contract, archive)
     for fixed, source, entry in zip(SIX_IDENTITIES, review["members"], identity["members"], strict=True):
         key = [source["market_raw"], source["code_raw"], source["name_raw"]]
         actual = (source["theme"], *key, source["relation"], source["candidate"], entry["exchange"], entry["company"])
@@ -424,8 +430,11 @@ def _validate(plan, *, archive=None):
     contract = _contract(plan.get("schema"))
     extra = {"run_date", "window_start", "window_end", "output", "approved_sha",
              "identity_status", "scope", "sdk_wheel"}
-    if contract is SIX_CONTRACT:
-        _require(archive is None, "six_unregistered_archive")
+    if contract is SIX_CONTRACT and archive is not None:
+        from overnight_quant.data.private_history import SixArchive
+
+        _require(type(archive) is SixArchive and plan["scope"] == "LIMITED_LIVE"
+                 and archive.json(archive.batch / "intent.json")["plan"] == plan, "six_unregistered_archive")
     if contract["schema"] in FIXED_WINDOWS:
         extra.add("evidence_dirs")
     _require(set(plan) == set(contract) | extra, "invalid_plan_fields")
@@ -451,7 +460,7 @@ def _validate(plan, *, archive=None):
         _require(day > _day(contract["cutoff"]), "run_must_follow_cutoff")
         _require(plan["approved_sha"] != contract["evidence_sha"], "historical_sha_not_executable")
     if contract is SIX_CONTRACT:
-        _six_evidence(plan["evidence_dirs"])
+        _six_evidence(plan["evidence_dirs"], archive)
     elif contract is DAIRY_CONTRACT:
         _dairy_evidence(plan["evidence_dirs"], archive)
     if plan["scope"] == "LIMITED_LIVE":
@@ -831,6 +840,14 @@ def _conclusion(root, intent, report, archive=None):
 
 
 def verify(root, anchor, *, archive=None):
+    if archive is not None:
+        from overnight_quant.data.private_history import Archive, SixArchive, SIX_CONFIRMATION
+
+        if anchor == SIX_CONFIRMATION or type(archive) is SixArchive:
+            _require(type(archive) is SixArchive and anchor == SIX_CONFIRMATION
+                     and Path(root) == archive.batch, "six_unregistered_archive")
+        else:
+            _require(type(archive) is Archive, "unregistered_archive")
     local = archive.path if archive else _local_path
     read = archive.json if archive else _read
     files = archive.files if archive else _files

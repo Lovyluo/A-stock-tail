@@ -114,8 +114,8 @@ def _line(item):
 def _price_line(item, linked):
     if len(item.theme.members) < 2:
         return ""
-    if linked and linked.label == item.label:
-        text = linked.headline
+    if linked and item.label in linked:
+        text = linked[item.label].headline
     else:
         n = len(item.theme.members[-2] | item.theme.members[-1])
         text = f"末两份并集 {n} 个 · 缺同段价格" if n else "末两份未见"
@@ -278,10 +278,13 @@ def pick(st, report, scope, linked):
         evidence(st, item, findings)
         return item.theme
 
-    if linked and linked.label in matches:
-        st.button(f"{linked.label} · 查看组内价格比较" if linked.data else f"{linked.label} · 查看核验缺口",
-                  icon=":material/show_chart:", on_click=open_theme, args=(linked.label,), key="td_prices:" + scope)
-        st.caption(linked.headline)
+    visible = [s for label, s in (linked or {}).items() if label in matches]
+    if visible:
+        for col, study in zip(st.columns(len(visible)), visible):
+            action = "查看组内价格比较" if study.data or study.group else "查看核验缺口"
+            col.button(f"{study.label} · {action}", icon=":material/show_chart:", on_click=open_theme,
+                       args=(study.label,), key=f"td_prices:{scope}:{study.label}")
+            col.caption(study.headline)
     if category == "发现概览" and not query:
         highlights(st, findings, scope, open_theme, linked=linked)
         return None
